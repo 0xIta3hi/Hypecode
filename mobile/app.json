@@ -1,0 +1,26 @@
+{
+  "expo": {
+    "name": "AI Command Bridge",
+    "slug": "ai-command-bridge-mobile",
+    "version": "0.1.0",
+    "sdkVersion": "55.0.0",
+    "orientation": "portrait",
+    "scheme": "ai-command-bridge",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.aicommandbridge.mobile"
+    },
+    "android": {
+      "package": "com.aicommandbridge.mobile",
+      "adaptiveIcon": {
+        "backgroundColor": "#1e1e2e"
+      }
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store"
+    ]
+  }
+}

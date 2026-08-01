@@ -1,0 +1,31 @@
+{
+  "name": "ai-command-bridge-mobile",
+  "version": "0.1.0",
+  "description": "Mobile companion app for AI Command Bridge — approve/deny AI commands remotely",
+  "main": "expo-router/entry",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo start --android",
+    "ios": "expo start --ios",
+    "web": "expo start --web"
+  },
+  "dependencies": {
+    "@expo/vector-icons": "^15.0.3",
+    "expo": "~55.0.5",
+    "expo-clipboard": "~55.0.9",
+    "expo-haptics": "~55.0.9",
+    "expo-router": "~55.0.6",
+    "expo-secure-store": "~55.0.9",
+    "expo-status-bar": "~55.0.4",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "react-native": "0.83.2",
+    "react-native-safe-area-context": "~5.6.0",
+    "react-native-screens": "~4.23.0",
+    "react-native-web": "^0.21.0",
+    "socket.io-client": "^4.7.0"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.24.0"
+  }
+}

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+*.vsix
+.vscode-test/
+out/
+.expo/
+ios/
+android/
+*.tsbuildinfo

@@ -1,0 +1,15 @@
+# Ignore cli images folder
+cli images/
+node_modules/
+dist/
+.env
+*.vsix
+.vscode-test/
+out/
+.expo/
+ios/
+android/
+*.tsbuildinfo
+.hypecode/
+npm-package/
+read.md 

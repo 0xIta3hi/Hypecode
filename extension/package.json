@@ -1,0 +1,144 @@
+{
+  "name": "ai-command-bridge",
+  "displayName": "AI Command Bridge",
+  "description": "Bridge AI assistant commands to a mobile approval workflow with real-time output streaming",
+  "version": "0.1.0",
+  "publisher": "ai-command-bridge",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ai-bridge.connect",
+        "title": "AI Bridge: Connect to Server"
+      },
+      {
+        "command": "ai-bridge.disconnect",
+        "title": "AI Bridge: Disconnect"
+      },
+      {
+        "command": "ai-bridge.showPairingCode",
+        "title": "AI Bridge: Show Pairing Code"
+      },
+      {
+        "command": "ai-bridge.submitCommand",
+        "title": "AI Bridge: Submit Command for Approval"
+      },
+      {
+        "command": "ai-bridge.showPendingCommands",
+        "title": "AI Bridge: Show Pending Commands"
+      },
+      {
+        "command": "ai-bridge.openChat",
+        "title": "AI Bridge: Open Chat Panel"
+      },
+      {
+        "command": "ai-bridge.selectModel",
+        "title": "AI Bridge: Select AI Model"
+      },
+      {
+        "command": "ai-bridge.launchClaudeCLI",
+        "title": "AI Bridge: Launch Claude Code CLI"
+      },
+      {
+        "command": "ai-bridge.launchOllamaCLI",
+        "title": "AI Bridge: Launch Ollama Claude Code CLI"
+      }
+    ],
+    "configuration": {
+      "title": "AI Command Bridge",
+      "properties": {
+        "ai-bridge.serverUrl": {
+          "type": "string",
+          "default": "http://localhost:3500",
+          "description": "Backend bridge server URL"
+        },
+        "ai-bridge.apiKey": {
+          "type": "string",
+          "default": "",
+          "description": "API key for authenticating with the bridge server"
+        },
+        "ai-bridge.autoConnect": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically connect to the bridge server on activation"
+        },
+        "ai-bridge.defaultShell": {
+          "type": "string",
+          "default": "",
+          "description": "Default shell to use for command execution (leave empty for system default)"
+        },
+        "ai-bridge.requireApproval": {
+          "type": "boolean",
+          "default": true,
+          "description": "Require mobile approval before executing commands"
+        },
+        "ai-bridge.preferredModel": {
+          "type": "string",
+          "default": "gpt-4o",
+          "description": "Preferred Copilot model family (e.g. gpt-4o, claude-sonnet, o1)"
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "ai-bridge",
+          "title": "AI Command Bridge",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "ai-bridge": [
+        {
+          "id": "ai-bridge.chat",
+          "name": "Chat (Synced with Mobile)",
+          "type": "webview"
+        },
+        {
+          "id": "ai-bridge.pendingCommands",
+          "name": "Pending Commands"
+        },
+        {
+          "id": "ai-bridge.commandHistory",
+          "name": "Command History"
+        },
+        {
+          "id": "ai-bridge.connection",
+          "name": "Connection Status"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "lint": "eslint src --ext ts",
+    "pretest": "npm run compile",
+    "test": "node ./dist/test/runTest.js",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/uuid": "^10.0.0",
+    "@types/vscode": "^1.85.0",
+    "@typescript-eslint/eslint-plugin": "^7.0.0",
+    "@typescript-eslint/parser": "^7.0.0",
+    "eslint": "^8.56.0",
+    "typescript": "^5.3.0"
+  },
+  "dependencies": {
+    "node-pty": "^1.1.0",
+    "socket.io-client": "^4.7.0",
+    "uuid": "^9.0.0"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "ai-command-bridge-test",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "e2e": "node e2e-flow.mjs"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.7.0"
+  }
+}
