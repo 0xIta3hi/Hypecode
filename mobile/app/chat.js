@@ -588,9 +588,29 @@ export default function ChatScreen() {
     });
 
     const unsubApprovalFailed = bridgeService.on('approval:failed', (payload) => {
-      setPendingApprovals((prev) =>
-        prev.map((a) => a.approvalId === payload.approvalId ? { ...a, status: 'pending' } : a)
-      );
+      setPendingApprovals((prev) => {
+        if (payload.reason === 'ALREADY_SETTLED' || payload.reason === 'EXPIRED' || payload.reason === 'NOT_FOUND') {
+          return prev.filter((a) => a.approvalId !== payload.approvalId);
+        }
+        return prev.map((a) => a.approvalId === payload.approvalId ? { ...a, status: 'pending' } : a);
+      });
+    });
+
+    const unsubSync = bridgeService.on('session:sync', (sync) => {
+      if (!Array.isArray(sync?.pendingApprovals)) return;
+      setPendingApprovals((prev) => {
+        const existing = new Set(prev.map((a) => a.approvalId));
+        const added = sync.pendingApprovals
+          .filter((a) => !existing.has(a.approvalId))
+          .map((a) => ({
+            approvalId: a.approvalId,
+            command: a.command,
+            description: a.description || '',
+            timestamp: new Date(a.createdAt || Date.now()).toISOString(),
+            status: 'pending',
+          }));
+        return [...prev, ...added];
+      });
     });
 
     return () => {
@@ -601,6 +621,7 @@ export default function ChatScreen() {
       unsubApprovalSettled();
       unsubApprovalDelivered();
       unsubApprovalFailed();
+      unsubSync();
     };
   }, []);
 

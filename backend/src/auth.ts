@@ -49,12 +49,14 @@ export function socketAuthMiddleware(
   socket: { handshake: { auth: Record<string, string> }; data: Record<string, unknown> },
   next: (err?: Error) => void,
 ): void {
-  const { apiKey, token } = socket.handshake.auth;
+  const { apiKey, token, sessionId, reconnectToken } = socket.handshake.auth ?? {};
 
   // API key auth (extension client)
   if (apiKey && validateApiKey(apiKey)) {
     socket.data.clientType = 'extension';
     socket.data.authenticated = true;
+    if (sessionId) { socket.data.resumeSessionId = sessionId; }
+    if (reconnectToken) { socket.data.reconnectToken = reconnectToken; }
     logger.info('Extension authenticated via API key');
     return next();
   }
@@ -66,6 +68,8 @@ export function socketAuthMiddleware(
       socket.data.clientType = payload.clientType;
       socket.data.sessionId = payload.sessionId;
       socket.data.authenticated = true;
+      if (sessionId) { socket.data.resumeSessionId = sessionId; }
+      if (reconnectToken) { socket.data.reconnectToken = reconnectToken; }
       logger.info('Mobile client authenticated via JWT');
       return next();
     }

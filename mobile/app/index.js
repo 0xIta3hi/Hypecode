@@ -42,27 +42,62 @@ export default function CommandsScreen() {
     });
 
     const unsubPending = bridgeService.on('command:pending', (payload) => {
-      setCommands((prev) => [
-        { ...payload, status: 'pending', receivedAt: new Date().toISOString() },
-        ...prev,
-      ]);
+      setCommands((prev) => {
+        if (prev.some((c) => c.commandId === payload.commandId)) {
+          return prev;
+        }
+        return [
+          { ...payload, status: 'pending', receivedAt: new Date().toISOString() },
+          ...prev,
+        ];
+      });
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
     });
 
-    const unsubComplete = bridgeService.on('command:complete', (payload) => {
+    const unsubStatus = bridgeService.on('command:status', (payload) => {
       setCommands((prev) =>
         prev.map((cmd) =>
           cmd.commandId === payload.commandId
-            ? { ...cmd, status: payload.exitCode === 0 ? 'completed' : 'failed', exitCode: payload.exitCode }
+            ? { ...cmd, status: payload.status, decisionReason: payload.reason }
             : cmd
         )
       );
     });
 
+    const unsubComplete = bridgeService.on('command:complete', (payload) => {
+      const nextStatus = payload.cancelled
+        ? 'cancelled'
+        : payload.timedOut
+          ? 'timed_out'
+          : payload.exitCode === 0
+            ? 'completed'
+            : 'failed';
+      setCommands((prev) =>
+        prev.map((cmd) =>
+          cmd.commandId === payload.commandId
+            ? { ...cmd, status: nextStatus, exitCode: payload.exitCode }
+            : cmd
+        )
+      );
+    });
+
+    const unsubSync = bridgeService.on('session:sync', (sync) => {
+      if (!Array.isArray(sync?.pendingCommands)) return;
+      setCommands((prev) => {
+        const existingIds = new Set(prev.map((c) => c.commandId));
+        const incoming = sync.pendingCommands
+          .filter((c) => !existingIds.has(c.commandId))
+          .map((c) => ({ ...c, receivedAt: c.createdAt || new Date().toISOString() }));
+        return [...incoming, ...prev];
+      });
+    });
+
     return () => {
       unsubState();
       unsubPending();
+      unsubStatus();
       unsubComplete();
+      unsubSync();
     };
   }, []);
 

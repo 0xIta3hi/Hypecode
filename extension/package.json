@@ -124,7 +124,7 @@
     "watch": "tsc -watch -p ./",
     "lint": "eslint src --ext ts",
     "pretest": "npm run compile",
-    "test": "node ./dist/test/runTest.js",
+    "test": "npm run compile && node --test test/*.test.mjs",
     "package": "vsce package"
   },
   "devDependencies": {

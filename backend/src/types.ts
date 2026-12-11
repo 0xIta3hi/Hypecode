@@ -2,11 +2,29 @@
  * AI Command Bridge — Shared Types (Backend)
  */
 
+export type CommandStatus =
+  | 'pending'
+  | 'approved'
+  | 'denied'
+  | 'timed_out'
+  | 'cancelled'
+  | 'executing'
+  | 'completed'
+  | 'failed';
+
+export type SessionStatus =
+  | 'created'
+  | 'paired'
+  | 'disconnected'
+  | 'expired'
+  | 'closed';
+
 export interface MessageEnvelope<T = unknown> {
   id: string;
   type: string;
   sessionId: string;
   timestamp: string;
+  idempotencyKey?: string;
   payload: T;
 }
 
@@ -15,8 +33,14 @@ export interface Session {
   pairingCode: string;
   extensionSocketId: string | null;
   mobileSocketId: string | null;
+  extensionReconnectToken: string;
+  mobileReconnectToken: string | null;
+  status: SessionStatus;
   createdAt: Date;
   expiresAt: Date;
+  lastActivityAt: Date;
+  extensionDisconnectedAt?: Date;
+  mobileDisconnectedAt?: Date;
   metadata: Record<string, unknown>;
 }
 
@@ -24,13 +48,34 @@ export interface CommandRecord {
   commandId: string;
   sessionId: string;
   command: string;
+  originalCommand?: string;
   source: string;
-  status: string;
+  description?: string;
+  workingDirectory?: string;
+  status: CommandStatus;
   riskLevel: string;
   createdAt: Date;
   decidedAt?: Date;
+  approvedBy?: string;
+  deniedBy?: string;
+  decisionReason?: string;
   completedAt?: Date;
   exitCode?: number;
+  timedOut?: boolean;
+  cancelled?: boolean;
+  idempotencyKey?: string;
+}
+
+export interface PendingApprovalRecord {
+  approvalId: string;
+  sessionId: string;
+  command: string;
+  description?: string;
+  status: 'pending' | 'allow' | 'deny' | 'timed_out' | 'cancelled';
+  createdAt: number;
+  expiresAt: number;
+  decidedAt?: number;
+  reason?: string;
 }
 
 // ─── Agent Context Switching Types ──────────────────────────────

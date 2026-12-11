@@ -2,17 +2,13 @@
  * AI Command Bridge Mobile — Bridge Service
  *
  * Socket.IO client that connects to the backend bridge server.
- * Manages authentication, pairing, and message relay for the mobile app.
+ * Manages authentication, pairing, session resumption, idempotent retries,
+ * and message relay for the mobile app.
  */
 
 import { io } from 'socket.io-client';
 
-// ─── Config ─────────────────────────────────────────────────────
-
-// Default backend URL (can be overridden from Settings)
 const DEFAULT_SERVER_URL = 'http://localhost:3500';
-
-// ─── Types ──────────────────────────────────────────────────────
 
 export const ConnectionState = {
   DISCONNECTED: 'disconnected',
@@ -21,14 +17,20 @@ export const ConnectionState = {
   PAIRED: 'paired',
 };
 
-// ─── Bridge Service Singleton ───────────────────────────────────
+function generateId(prefix = 'msg') {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 class BridgeService {
   socket = null;
   state = ConnectionState.DISCONNECTED;
   sessionId = null;
+  reconnectToken = null;
+  serverUrl = null;
+  authToken = null;
   listeners = new Map();
   stateListeners = new Set();
+  ioFactory = io;
 
   /**
    * Connect to the backend server with a JWT token.
@@ -39,10 +41,23 @@ class BridgeService {
       return;
     }
 
+    if (this.socket) {
+      this.socket.removeAllListeners();
+      this.socket.disconnect();
+      this.socket = null;
+    }
+
+    this.serverUrl = serverUrl || DEFAULT_SERVER_URL;
+    this.authToken = token;
     this.setState(ConnectionState.CONNECTING);
 
-    this.socket = io(serverUrl || DEFAULT_SERVER_URL, {
-      auth: { token },
+    this.socket = this.ioFactory(this.serverUrl, {
+      auth: {
+        token,
+        ...(this.sessionId && this.reconnectToken
+          ? { sessionId: this.sessionId, reconnectToken: this.reconnectToken }
+          : {}),
+      },
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: 10,
@@ -52,13 +67,24 @@ class BridgeService {
 
     this.socket.on('connect', () => {
       console.log('Connected to bridge server');
-      this.setState(ConnectionState.CONNECTED);
+      if (this.sessionId && this.reconnectToken) {
+        this.socket.emit('session:resume', {
+          sessionId: this.sessionId,
+          reconnectToken: this.reconnectToken,
+        });
+      } else {
+        this.setState(ConnectionState.CONNECTED);
+      }
     });
 
     this.socket.on('disconnect', (reason) => {
       console.log('Disconnected:', reason);
-      this.setState(ConnectionState.DISCONNECTED);
-      this.sessionId = null;
+      // Preserve sessionId and reconnectToken across transient disconnects
+      if (reason === 'io client disconnect') {
+        this.setState(ConnectionState.DISCONNECTED);
+      } else {
+        this.setState(ConnectionState.CONNECTING);
+      }
     });
 
     this.socket.on('connect_error', (error) => {
@@ -72,13 +98,47 @@ class BridgeService {
     // Session events
     this.socket.on('session:paired', (data) => {
       this.sessionId = data.sessionId;
+      if (data.reconnectToken) {
+        this.reconnectToken = data.reconnectToken;
+      }
+      this.syncSocketAuth();
       this.setState(ConnectionState.PAIRED);
       this.emit('session:paired', data);
+    });
+
+    this.socket.on('session:resumed', (data) => {
+      this.sessionId = data.sessionId;
+      if (data.reconnectToken) {
+        this.reconnectToken = data.reconnectToken;
+      }
+      this.syncSocketAuth();
+      this.setState(ConnectionState.PAIRED);
+      this.emit('session:resumed', data);
+    });
+
+    this.socket.on('session:resume-failed', (data) => {
+      console.warn('Session resume failed:', data);
+      this.sessionId = null;
+      this.reconnectToken = null;
+      this.syncSocketAuth();
+      this.setState(ConnectionState.CONNECTED);
+      this.emit('session:resume-failed', data);
+    });
+
+    this.socket.on('session:sync', (data) => {
+      this.emit('session:sync', data);
     });
 
     this.socket.on('session:extension-disconnected', () => {
       this.setState(ConnectionState.CONNECTED);
       this.emit('session:extension-disconnected');
+    });
+
+    this.socket.on('session:extension-reconnected', (data) => {
+      if (this.sessionId) {
+        this.setState(ConnectionState.PAIRED);
+      }
+      this.emit('session:extension-reconnected', data);
     });
 
     // Command events from extension
@@ -92,6 +152,10 @@ class BridgeService {
 
     this.socket.on('command:complete', (envelope) => {
       this.emit('command:complete', envelope.payload);
+    });
+
+    this.socket.on('command:status', (envelope) => {
+      this.emit('command:status', envelope.payload);
     });
 
     this.socket.on('command:suggest_fix', (envelope) => {
@@ -115,55 +179,44 @@ class BridgeService {
       this.emit('chat:stream-end', envelope.payload);
     });
 
-    // AI-extracted commands from chat responses
     this.socket.on('chat:command', (envelope) => {
       this.emit('chat:command', envelope.payload);
     });
 
-    // Model list from extension (for model selector)
     this.socket.on('chat:models', (envelope) => {
       this.emit('chat:models', envelope.payload);
     });
 
-    // Mode change from extension (sync mode pills)
     this.socket.on('chat:mode-change', (envelope) => {
       this.emit('chat:mode-change', envelope.payload);
     });
 
-    // Extension requests cancellation of current model generation
     this.socket.on('chat:cancel-current', (envelope) => {
       this.emit('chat:cancel-current', envelope.payload);
     });
 
-    // Structured tool progress events from extension
     this.socket.on('chat:tool-action', (envelope) => {
       this.emit('chat:tool-action', envelope.payload);
     });
 
-    // Command approval request from extension
     this.socket.on('chat:command-approval', (envelope) => {
       this.emit('chat:command-approval', envelope.payload);
     });
 
-    // Approval settled — extension confirms it received a response
     this.socket.on('chat:command-approval-settled', (envelope) => {
       this.emit('chat:command-approval-settled', envelope.payload);
     });
 
-    // ─── CLI Session Events ─────────────────────────────────────
-
-    // CLI output stream from extension
+    // CLI Session Events
     this.socket.on('cli:output', (envelope) => {
       this.emit('cli:output', envelope.payload);
     });
 
-    // CLI session status updates
     this.socket.on('cli:status', (envelope) => {
       this.emit('cli:status', envelope.payload);
     });
 
-    // ─── Timeline Events ────────────────────────────────────────
-
+    // Timeline Events
     this.socket.on('timeline:sync', (data) => {
       this.emit('timeline:sync', data);
     });
@@ -181,8 +234,18 @@ class BridgeService {
     });
   }
 
+  syncSocketAuth() {
+    if (!this.socket) return;
+    this.socket.auth = {
+      token: this.authToken,
+      ...(this.sessionId && this.reconnectToken
+        ? { sessionId: this.sessionId, reconnectToken: this.reconnectToken }
+        : {}),
+    };
+  }
+
   /**
-   * Disconnect from the backend server.
+   * Disconnect intentionally from the backend server (clears session state).
    */
   disconnect() {
     if (this.socket) {
@@ -191,12 +254,10 @@ class BridgeService {
       this.socket = null;
     }
     this.sessionId = null;
+    this.reconnectToken = null;
     this.setState(ConnectionState.DISCONNECTED);
   }
 
-  /**
-   * Pair with a VS Code session using a 6-digit code.
-   */
   pair(pairingCode) {
     if (!this.socket?.connected) {
       console.error('Not connected');
@@ -205,192 +266,173 @@ class BridgeService {
     this.socket.emit('session:pair', { pairingCode });
   }
 
-  /**
-   * Request the full timeline from the server.
-   */
+  requestSessionSync() {
+    if (!this.socket?.connected) return;
+    this.socket.emit('session:sync-request', {});
+  }
+
   requestTimeline() {
     if (!this.socket?.connected) return;
     this.socket.emit('timeline:request', {});
   }
 
-  /**
-   * Rollback the workspace state to a specific git hash.
-   */
   rollbackTo(hash) {
     this.sendMessage('command:rollback-to', { hash });
   }
 
   /**
-   * Approve a pending command.
+   * Approve a pending command with stable idempotency key.
    */
-  approveCommand(commandId) {
+  approveCommand(commandId, idempotencyKey = `approve:${commandId}`) {
     this.sendMessage('command:approve', {
       commandId,
       approvedBy: 'mobile-user',
       modifications: null,
-    });
+    }, idempotencyKey);
   }
 
   /**
-   * Deny a pending command.
+   * Deny a pending command with stable idempotency key.
    */
-  denyCommand(commandId, reason = '') {
+  denyCommand(commandId, reason = '', idempotencyKey = `deny:${commandId}`) {
     this.sendMessage('command:deny', {
       commandId,
       deniedBy: 'mobile-user',
       reason,
-    });
+    }, idempotencyKey);
   }
 
   /**
-   * Send a custom command to VS Code.
+   * Cancel a pending or executing command.
    */
-  sendCustomCommand(command, description = '') {
+  cancelCommand(commandId, reason = 'mobile_cancelled') {
+    this.sendMessage('command:cancel', { commandId, reason }, `cancel:${commandId}`);
+  }
+
+  /**
+   * Send a custom command to VS Code with a stable idempotency key.
+   */
+  sendCustomCommand(command, description = '', idempotencyKey = generateId('custom')) {
     this.sendMessage('command:custom', {
       command,
       description: description || `Remote command: ${command}`,
-    });
+      idempotencyKey,
+    }, idempotencyKey);
   }
 
-  /**
-   * Request a rollback for a failed high-risk command.
-   */
   rollbackCommand(commandId) {
     this.sendMessage('command:rollback', { commandId });
   }
 
-  /**
-   * Send a chat message from mobile to VS Code.
-   * @param {string} message - The user's message text
-   * @param {'agent'|'ask'|'plan'} [mode='agent'] - Chat mode
-   */
-  sendChatMessage(message, mode = 'agent') {
+  sendChatMessage(message, mode = 'agent', idempotencyKey = generateId('mobile')) {
     this.sendMessage('chat:mobile-message', {
       message,
-      id: `mobile-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      id: idempotencyKey,
       mode,
-    });
+    }, idempotencyKey);
   }
 
-  /**
-   * Notify the extension that mobile changed chat mode.
-   * @param {'agent'|'ask'|'plan'} mode
-   */
   sendModeChange(mode) {
     this.sendMessage('chat:mode-change', { mode });
   }
 
-  /**
-   * Request cancellation of the currently running model task.
-   */
   cancelCurrentTask() {
     this.sendMessage('chat:cancel-current', { timestamp: new Date().toISOString() });
   }
 
-  /**
-   * Select a different AI model (sent to VS Code extension).
-   */
   selectModel(modelId) {
     this.sendMessage('chat:select-model', { modelId });
   }
 
-  /**
-   * Request the list of available models from the extension.
-   */
   requestModels() {
     this.sendMessage('chat:request-models', {});
   }
 
   /**
    * Respond to a command approval request (allow or deny).
-   * Uses Socket.IO acknowledgment to confirm delivery.
-   * Retries up to 3 times if the ack indicates failure or times out.
+   * Uses a stable idempotencyKey across retries and clears the ack-timeout timer on settlement.
    */
-  respondCommandApproval(approvalId, decision, _retryCount = 0) {
+  respondCommandApproval(approvalId, decision, _retryCount = 0, _idempotencyKey = `approval:${approvalId}`) {
     const MAX_RETRIES = 3;
     const RETRY_DELAY = 1500;
+    const ACK_TIMEOUT_MS = 4000;
+    const normalizedDecision = decision === 'allow' ? 'allow' : 'deny';
 
     if (!this.socket?.connected) {
       console.error('Cannot send approval response: not connected');
-      // Retry after reconnect delay
       if (_retryCount < MAX_RETRIES) {
-        setTimeout(() => this.respondCommandApproval(approvalId, decision, _retryCount + 1), RETRY_DELAY);
+        setTimeout(
+          () => this.respondCommandApproval(approvalId, normalizedDecision, _retryCount + 1, _idempotencyKey),
+          RETRY_DELAY,
+        );
+      } else {
+        this.emit('approval:failed', { approvalId, decision: normalizedDecision, reason: 'disconnected' });
       }
       return;
     }
 
     const envelope = {
-      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      id: _idempotencyKey,
+      idempotencyKey: _idempotencyKey,
       type: 'chat:command-response',
       sessionId: this.sessionId || '',
       timestamp: new Date().toISOString(),
-      payload: { approvalId, decision },
+      payload: { approvalId, decision: normalizedDecision },
     };
 
-    // Emit with ack callback
+    let settled = false;
+
+    const retryOrFail = (reason) => {
+      if (_retryCount < MAX_RETRIES) {
+        setTimeout(
+          () => this.respondCommandApproval(approvalId, normalizedDecision, _retryCount + 1, _idempotencyKey),
+          RETRY_DELAY,
+        );
+      } else {
+        console.error(`Approval delivery failed after ${MAX_RETRIES} retries for ${approvalId}: ${reason}`);
+        this.emit('approval:failed', { approvalId, decision: normalizedDecision, reason });
+      }
+    };
+
+    const ackTimeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      console.warn(`Approval ack timed out for ${approvalId}, retry #${_retryCount + 1}`);
+      retryOrFail('ack_timeout');
+    }, ACK_TIMEOUT_MS);
+
     this.socket.emit('chat:command-response', envelope, (ackStatus) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(ackTimeout);
+
       if (ackStatus?.ok) {
-        console.log(`Approval response delivered for ${approvalId}: ${decision}`);
-        this.emit('approval:delivered', { approvalId, decision });
+        console.log(`Approval response delivered for ${approvalId}: ${normalizedDecision}`);
+        this.emit('approval:delivered', { approvalId, decision: normalizedDecision });
+      } else if (ackStatus?.code === 'ALREADY_SETTLED' || ackStatus?.code === 'EXPIRED' || ackStatus?.code === 'NOT_FOUND') {
+        console.warn(`Approval rejected by server for ${approvalId}: ${ackStatus.code}`);
+        this.emit('approval:failed', { approvalId, decision: normalizedDecision, reason: ackStatus.code });
       } else {
         console.warn(`Approval ack failed for ${approvalId}, retry #${_retryCount + 1}`);
-        if (_retryCount < MAX_RETRIES) {
-          setTimeout(() => this.respondCommandApproval(approvalId, decision, _retryCount + 1), RETRY_DELAY);
-        } else {
-          console.error(`Approval delivery failed after ${MAX_RETRIES} retries for ${approvalId}`);
-          this.emit('approval:failed', { approvalId, decision });
-        }
+        retryOrFail(ackStatus?.code || 'ack_failed');
       }
     });
-
-    // Timeout fallback: if no ack within 4s, retry
-    setTimeout(() => {
-      // The ack callback may or may not have fired. We check if we need to retry
-      // by seeing if an 'approval:delivered' was emitted for this approvalId.
-      // Since we can't easily check that, just re-send idempotently on timeout
-      // (the extension ignores duplicate approvalIds once settled).
-      if (_retryCount < MAX_RETRIES) {
-        // Re-emit as a safety net — idempotent on extension side
-        if (this.socket?.connected) {
-          this.socket.emit('chat:command-response', envelope);
-        }
-      }
-    }, 4000);
   }
 
   // ─── CLI Session Methods ─────────────────────────────────────
 
-  /**
-   * Start a CLI agent session (e.g., GitHub Copilot CLI).
-   * @param {string} agent - Agent name ('copilot', 'gh', etc.)
-   * @param {string[]} [args] - Command line arguments
-   * @param {string} [cwd] - Working directory
-   */
   startCLI(agent, args = [], cwd = '') {
     this.sendMessage('cli:start', { agent, args, cwd });
   }
 
-  /**
-   * Start a CLI agent session with full config (supports Claude Code, Ollama, Copilot).
-   * @param {{ agent: string, agentType?: string, args?: string[], cwd?: string, ollamaModel?: string }} config
-   */
   startCLIAgent({ agent, agentType, args = [], cwd = '', ollamaModel }) {
     this.sendMessage('cli:start', { agent, agentType, args, cwd, ollamaModel });
   }
 
-  /**
-   * Send input to a running CLI session.
-   * @param {string} sessionId - CLI session ID
-   * @param {string} data - Input text or control key name
-   */
   sendCLIInput(sessionId, data) {
     this.sendMessage('cli:input', { sessionId, data });
   }
 
-  /**
-   * Stop a running CLI session.
-   * @param {string} sessionId - CLI session ID
-   */
   stopCLI(sessionId) {
     this.sendMessage('cli:stop', { sessionId });
   }
@@ -410,8 +452,6 @@ class BridgeService {
     return () => this.stateListeners.delete(callback);
   }
 
-  // ─── Private ────────────────────────────────────────────────
-
   emit(event, data) {
     const callbacks = this.listeners.get(event);
     if (callbacks) {
@@ -428,24 +468,29 @@ class BridgeService {
     }
   }
 
-  sendMessage(type, payload) {
+  sendMessage(type, payload, idempotencyKey = generateId('msg'), ack = undefined) {
     if (!this.socket?.connected) {
       console.error(`Cannot send ${type}: not connected`);
       return;
     }
 
     const envelope = {
-      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      id: idempotencyKey,
+      idempotencyKey,
       type,
       sessionId: this.sessionId || '',
       timestamp: new Date().toISOString(),
       payload,
     };
 
-    this.socket.emit(type, envelope);
+    if (typeof ack === 'function') {
+      this.socket.emit(type, envelope, ack);
+    } else {
+      this.socket.emit(type, envelope);
+    }
   }
 }
 
-// Export singleton
 export const bridgeService = new BridgeService();
+export { BridgeService };
 export default bridgeService;

@@ -94,6 +94,8 @@ export function createBridgeServer(config: Partial<ServerConfig> = {}): BridgeSe
           // Accept 'apiKey' or 'token' for flexibility
           const clientApiKey = socket.handshake.auth?.apiKey || socket.handshake.auth?.token;
           const clientType = socket.handshake.auth?.clientType ?? 'mobile';
+          const sessionId = socket.handshake.auth?.sessionId;
+          const reconnectToken = socket.handshake.auth?.reconnectToken;
 
           if (clientApiKey !== apiKey) {
             logger.warn(`Auth failed for ${socket.id}`);
@@ -101,6 +103,8 @@ export function createBridgeServer(config: Partial<ServerConfig> = {}): BridgeSe
           }
 
           socket.data.clientType = clientType;
+          if (sessionId) { socket.data.resumeSessionId = sessionId; }
+          if (reconnectToken) { socket.data.reconnectToken = reconnectToken; }
           next();
         });
 
@@ -140,6 +144,10 @@ export function createBridgeServer(config: Partial<ServerConfig> = {}): BridgeSe
     },
 
     getPort(): number {
+      const addr = httpServer?.address();
+      if (addr && typeof addr === 'object') {
+        return addr.port;
+      }
       return port;
     },
 

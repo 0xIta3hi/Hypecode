@@ -7,6 +7,24 @@
 import winston from 'winston';
 import { config } from './config.js';
 
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export interface StructuredLogFields {
+  sessionId?: string;
+  commandId?: string;
+  approvalId?: string;
+  idempotencyKey?: string;
+  clientType?: string;
+  socketId?: string;
+  riskLevel?: string;
+  status?: string;
+  durationMs?: number;
+  exitCode?: number | null;
+  reason?: string;
+  error?: string;
+  [key: string]: unknown;
+}
+
 export const logger = winston.createLogger({
   level: config.logLevel,
   format: winston.format.combine(
@@ -14,7 +32,7 @@ export const logger = winston.createLogger({
     winston.format.errors({ stack: true }),
     winston.format.json(),
   ),
-  defaultMeta: { service: 'ai-command-bridge-backend' },
+  defaultMeta: { service: 'ai-command-bridge-backend', component: 'backend' },
   transports: [
     new winston.transports.Console({
       format: winston.format.combine(
@@ -29,3 +47,17 @@ export const logger = winston.createLogger({
     }),
   ],
 });
+
+/**
+ * Emit a structured lifecycle / audit log event with consistent fields.
+ */
+export function logEvent(
+  level: LogLevel,
+  event: string,
+  fields: StructuredLogFields = {},
+): void {
+  logger.log(level, event, {
+    event,
+    ...fields,
+  });
+}

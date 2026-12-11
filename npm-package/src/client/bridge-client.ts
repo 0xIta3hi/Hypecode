@@ -1,12 +1,29 @@
 /**
  * AI Command Bridge — Bridge Client
+ *
+ * Manages Socket.IO connection, session resumption, queued critical messages,
+ * and hardened approval request/response lifecycle.
  */
 
 import { io, Socket } from 'socket.io-client';
 import { v4 as uuidv4 } from 'uuid';
 import { EventEmitter } from 'events';
-import { logger } from '../shared/logger.js';
+import { logEvent, logger } from '../shared/logger.js';
 import type { MessageEnvelope, ConnectionState, SessionInfo } from '../shared/types.js';
+
+export interface ApprovalRequestOptions {
+  timeoutMs?: number;
+  rebroadcastMs?: number;
+  signal?: AbortSignal;
+}
+
+const QUEUEABLE_EVENTS = new Set([
+  'command:pending',
+  'command:complete',
+  'command:status',
+  'chat:command-approval-settled',
+  'agent:command-run',
+]);
 
 export class BridgeClient extends EventEmitter {
   private socket: Socket | null = null;
@@ -15,6 +32,11 @@ export class BridgeClient extends EventEmitter {
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 10;
   private _approvalBuffer = new Map<string, string>();
+  private _settledApprovals = new Map<string, number>();
+  private _outboundQueue: Array<{ type: string; envelope: MessageEnvelope }> = [];
+  private readonly maxQueueSize = 100;
+  private serverUrl = '';
+  private apiKey?: string;
 
   get state(): ConnectionState {
     return this._state;
@@ -34,11 +56,25 @@ export class BridgeClient extends EventEmitter {
       return;
     }
 
+    if (this.socket) {
+      this.socket.removeAllListeners();
+      this.socket.disconnect();
+      this.socket = null;
+    }
+
+    this.serverUrl = serverUrl;
+    this.apiKey = apiKey;
     this.setState('connecting');
     logger.info(`Connecting to ${serverUrl}`);
 
     this.socket = io(serverUrl, {
-      auth: { apiKey, clientType: 'extension' },
+      auth: {
+        apiKey,
+        clientType: 'extension',
+        ...(this._session?.sessionId && this._session?.reconnectToken
+          ? { sessionId: this._session.sessionId, reconnectToken: this._session.reconnectToken }
+          : {}),
+      },
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: this.maxReconnectAttempts,
@@ -57,6 +93,9 @@ export class BridgeClient extends EventEmitter {
       this.socket = null;
     }
     this._session = null;
+    this._outboundQueue = [];
+    this._approvalBuffer.clear();
+    this._settledApprovals.clear();
     this.setState('disconnected');
   }
 
@@ -90,54 +129,109 @@ export class BridgeClient extends EventEmitter {
     this.sendMessage('agent:request-handoff-summary', { toAgent });
   }
 
-  requestCommandApproval(approvalId: string, command: string, description?: string): Promise<'allow' | 'deny'> {
+  requestCommandApproval(
+    approvalId: string,
+    command: string,
+    description?: string,
+    options: ApprovalRequestOptions = {},
+  ): Promise<'allow' | 'deny'> {
+    const timeoutMs = options.timeoutMs ?? 120_000;
+    const rebroadcastMs = options.rebroadcastMs ?? 8_000;
+
+    if (options.signal?.aborted) {
+      logEvent('info', 'approval.cancelled', { approvalId, reason: 'already_aborted' });
+      return Promise.resolve('deny');
+    }
+
     return new Promise((resolve) => {
       let settled = false;
       const payload = { approvalId, command, description: description || '', timestamp: new Date().toISOString() };
 
-      const settle = (decision: 'allow' | 'deny') => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        this.sendMessage('chat:command-approval-settled', { approvalId, decision });
-        resolve(decision);
-      };
-
-      const onResponse = (resp: { approvalId: string; decision: string }) => {
-        if (settled || resp.approvalId !== approvalId) return;
-        settle(resp.decision === 'allow' ? 'allow' : 'deny');
-      };
-
-      this.on('chat:command-response', onResponse);
-
-      const buffered = this._approvalBuffer.get(approvalId);
-      if (buffered) {
-        this._approvalBuffer.delete(approvalId);
-        settle(buffered === 'allow' ? 'allow' : 'deny');
-        return;
-      }
-
       const cleanup = () => {
         this.removeListener('chat:command-response', onResponse);
+        options.signal?.removeEventListener('abort', onAbort);
         clearTimeout(timer);
         clearInterval(rebroadcast);
       };
 
-      const timer = setTimeout(() => settle('deny'), 120_000);
-      const rebroadcast = setInterval(() => {
-        if (settled) return;
-        this.sendMessage('chat:command-approval', { ...payload, retry: true });
-      }, 8_000);
+      const settle = (decision: 'allow' | 'deny', reason: string) => {
+        if (settled) { return; }
+        settled = true;
+        cleanup();
+        this._approvalBuffer.delete(approvalId);
+        this.markApprovalSettled(approvalId);
 
+        logEvent('info', decision === 'allow' ? 'approval.approved' : 'approval.denied', {
+          sessionId: this._session?.sessionId,
+          approvalId,
+          decision,
+          reason,
+        });
+
+        this.sendMessage('chat:command-approval-settled', { approvalId, decision, reason });
+        resolve(decision);
+      };
+
+      const onResponse = (resp: { approvalId?: string; decision?: string }) => {
+        if (settled || resp?.approvalId !== approvalId) { return; }
+        settle(resp.decision === 'allow' ? 'allow' : 'deny', 'user');
+      };
+
+      const onAbort = () => {
+        settle('deny', 'cancelled');
+      };
+
+      this.on('chat:command-response', onResponse);
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const buffered = this._approvalBuffer.get(approvalId);
+      if (buffered !== undefined) {
+        this._approvalBuffer.delete(approvalId);
+        settle(buffered === 'allow' ? 'allow' : 'deny', 'buffered');
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        logEvent('warn', 'approval.timed_out', {
+          sessionId: this._session?.sessionId,
+          approvalId,
+          timeoutMs,
+        });
+        settle('deny', 'timeout');
+      }, timeoutMs);
+
+      const rebroadcast = setInterval(() => {
+        if (settled) { return; }
+        this.sendMessage('chat:command-approval', { ...payload, retry: true });
+      }, rebroadcastMs);
+
+      logEvent('info', 'approval.requested', {
+        sessionId: this._session?.sessionId,
+        approvalId,
+      });
       this.sendMessage('chat:command-approval', payload);
     });
   }
 
-  private sendMessage<T>(type: string, payload: T): void {
-    if (!this.socket?.connected) {
-      return;
+  private markApprovalSettled(approvalId: string): void {
+    this._settledApprovals.set(approvalId, Date.now() + 300_000);
+    if (this._settledApprovals.size > 500) {
+      const oldest = this._settledApprovals.keys().next().value;
+      if (oldest) { this._settledApprovals.delete(oldest); }
     }
+  }
 
+  private isApprovalSettled(approvalId: string): boolean {
+    const exp = this._settledApprovals.get(approvalId);
+    if (!exp) { return false; }
+    if (exp < Date.now()) {
+      this._settledApprovals.delete(approvalId);
+      return false;
+    }
+    return true;
+  }
+
+  private sendMessage<T>(type: string, payload: T): void {
     const envelope: MessageEnvelope<T> = {
       id: uuidv4(),
       type,
@@ -146,16 +240,49 @@ export class BridgeClient extends EventEmitter {
       payload,
     };
 
+    if (!this.socket?.connected) {
+      if (QUEUEABLE_EVENTS.has(type)) {
+        if (this._outboundQueue.length >= this.maxQueueSize) {
+          this._outboundQueue.shift();
+        }
+        this._outboundQueue.push({ type, envelope });
+      }
+      return;
+    }
+
     this.socket.emit(type, envelope);
   }
 
+  private flushOutboundQueue(): void {
+    if (!this.socket?.connected || this._outboundQueue.length === 0) {
+      return;
+    }
+    const items = this._outboundQueue.splice(0, this._outboundQueue.length);
+    for (const item of items) {
+      item.envelope.sessionId = this._session?.sessionId ?? item.envelope.sessionId;
+      this.socket.emit(item.type, item.envelope);
+    }
+  }
+
+  private syncSocketAuth(): void {
+    if (!this.socket) { return; }
+    this.socket.auth = {
+      apiKey: this.apiKey,
+      clientType: 'extension',
+      ...(this._session?.sessionId && this._session?.reconnectToken
+        ? { sessionId: this._session.sessionId, reconnectToken: this._session.reconnectToken }
+        : {}),
+    };
+  }
+
   private setupEventHandlers(): void {
-    if (!this.socket) return;
+    if (!this.socket) { return; }
 
     this.socket.on('connect', () => {
       this.reconnectAttempts = 0;
-      this.setState('connected');
+      this.setState(this._session?.mobileConnected ? 'paired' : 'connected');
       logger.success('Connected to server');
+      this.flushOutboundQueue();
     });
 
     this.socket.on('disconnect', (reason) => {
@@ -177,14 +304,34 @@ export class BridgeClient extends EventEmitter {
       }
     });
 
-    this.socket.on('session:created', (data: { sessionId: string; pairingCode: string }) => {
+    this.socket.on('session:created', (data: { sessionId: string; pairingCode: string; reconnectToken?: string }) => {
       this._session = {
         sessionId: data.sessionId,
         pairingCode: data.pairingCode,
+        reconnectToken: data.reconnectToken,
         connectedAt: new Date().toISOString(),
         mobileConnected: false,
       };
+      this.syncSocketAuth();
       this.emit('session:created', this._session);
+    });
+
+    this.socket.on('session:resumed', (data: { sessionId: string; pairingCode: string; reconnectToken?: string; mobileConnected?: boolean }) => {
+      this._session = {
+        sessionId: data.sessionId,
+        pairingCode: data.pairingCode,
+        reconnectToken: data.reconnectToken ?? this._session?.reconnectToken,
+        connectedAt: this._session?.connectedAt ?? new Date().toISOString(),
+        mobileConnected: !!data.mobileConnected,
+      };
+      this.syncSocketAuth();
+      this.setState(data.mobileConnected ? 'paired' : 'connected');
+      logEvent('info', 'session.resumed', {
+        sessionId: data.sessionId,
+        mobileConnected: !!data.mobileConnected,
+      });
+      this.flushOutboundQueue();
+      this.emit('session:resumed', this._session);
     });
 
     this.socket.on('session:paired', () => {
@@ -194,6 +341,14 @@ export class BridgeClient extends EventEmitter {
       this.setState('paired');
       logger.success('📱 Mobile paired!');
       this.emit('session:paired');
+    });
+
+    this.socket.on('session:mobile-reconnected', () => {
+      if (this._session) {
+        this._session.mobileConnected = true;
+      }
+      this.setState('paired');
+      this.emit('session:mobile-reconnected');
     });
 
     this.socket.on('session:mobile-disconnected', () => {
@@ -210,10 +365,19 @@ export class BridgeClient extends EventEmitter {
     });
 
     this.socket.on('chat:command-response', (envelope: MessageEnvelope) => {
-      const resp = envelope.payload as { approvalId: string; decision: string };
-      this._approvalBuffer.set(resp.approvalId, resp.decision);
-      setTimeout(() => this._approvalBuffer.delete(resp.approvalId), 30_000);
-      this.emit('chat:command-response', resp);
+      const resp = envelope.payload as { approvalId?: string; decision?: string };
+      if (!resp?.approvalId) { return; }
+      if (this.isApprovalSettled(resp.approvalId)) {
+        logEvent('debug', 'approval.late_response_ignored', {
+          sessionId: this._session?.sessionId,
+          approvalId: resp.approvalId,
+        });
+        return;
+      }
+      const normalized = resp.decision === 'allow' ? 'allow' : 'deny';
+      this._approvalBuffer.set(resp.approvalId, normalized);
+      setTimeout(() => this._approvalBuffer.delete(resp.approvalId!), 30_000).unref?.();
+      this.emit('chat:command-response', { approvalId: resp.approvalId, decision: normalized });
     });
 
     this.socket.on('cli:start', (envelope: MessageEnvelope) => {

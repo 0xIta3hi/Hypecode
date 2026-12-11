@@ -1,26 +1,35 @@
 /**
  * AI Command Bridge — Command Manager
  *
- * Manages the lifecycle of commands: submission, approval, execution, output streaming.
- * Uses the VS Code Terminal API for secure sandboxed command execution.
+ * Manages the lifecycle of commands: submission, explicit approval/denial,
+ * single-process execution with timeouts & cancellation, output streaming,
+ * idempotent deduplication, and structured audit logging.
  */
 
 import * as vscode from 'vscode';
 import { v4 as uuidv4 } from 'uuid';
-import { exec, ChildProcess } from 'child_process';
+import { execFile, spawn, ChildProcess } from 'child_process';
 import { promisify } from 'util';
-import { logger } from './logger';
+import { logEvent, logger } from './logger';
 import { BridgeClient } from './bridge-client';
 import type {
+  CommandStatus,
   PendingCommand,
   RiskLevel,
   CommandApprovePayload,
+  CommandCancelPayload,
   CommandDenyPayload,
   CommandCustomPayload,
-  CommandRollbackPayload,
 } from './types';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+export interface CommandManagerOptions {
+  approvalTimeoutMs?: number;
+  executionTimeoutMs?: number;
+  killGraceMs?: number;
+  idempotencyTtlMs?: number;
+}
 
 // ─── Risk Assessment ───────────────────────────────────────────
 
@@ -44,13 +53,18 @@ const LOW_RISK_PATTERNS = [
   /^npm\s+(ls|list|outdated|view)\b/,
 ];
 
-function assessRisk(command: string): RiskLevel {
+export function assessRisk(command: string): RiskLevel {
   const trimmed = command.trim();
 
   for (const pattern of HIGH_RISK_PATTERNS) {
     if (pattern.test(trimmed)) {
       return 'high';
     }
+  }
+
+  // Commands with shell chaining, redirection, or subshells are never low-risk
+  if (/[|;&><`]|\$\(/.test(trimmed)) {
+    return 'medium';
   }
 
   for (const pattern of LOW_RISK_PATTERNS) {
@@ -67,26 +81,60 @@ function assessRisk(command: string): RiskLevel {
 export class CommandManager {
   private pendingCommands = new Map<string, PendingCommand>();
   private activeProcesses = new Map<string, ChildProcess>();
+  private inFlightExecutions = new Set<string>();
+  private approvalTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private executionTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private killTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private terminationReasons = new Map<string, { type: 'cancelled' | 'timed_out'; reason: string }>();
+  private seenIdempotencyKeys = new Map<string, { commandId: string; expiresAt: number }>();
+
   private terminals = new Map<string, vscode.Terminal>();
+  private terminalWriteEmitter: vscode.EventEmitter<string> | null = null;
   private outputSequence = new Map<string, number>();
   private stderrBuffers = new Map<string, string[]>();
+
+  private readonly approvalTimeoutMs: number;
+  private readonly executionTimeoutMs: number;
+  private readonly killGraceMs: number;
+  private readonly idempotencyTtlMs: number;
 
   private readonly _onCommandsChanged = new vscode.EventEmitter<void>();
   public readonly onCommandsChanged = this._onCommandsChanged.event;
 
-  constructor(private bridge: BridgeClient) {
+  constructor(private bridge: BridgeClient, options: CommandManagerOptions = {}) {
+    this.approvalTimeoutMs = options.approvalTimeoutMs ?? 120_000;
+    this.executionTimeoutMs = options.executionTimeoutMs ?? 300_000;
+    this.killGraceMs = options.killGraceMs ?? 5_000;
+    this.idempotencyTtlMs = options.idempotencyTtlMs ?? 600_000;
     this.setupBridgeListeners();
   }
 
   /**
-   * Submit a command for mobile approval.
+   * Submit a command for approval. Never executes without explicit approval transition.
    */
   submitCommand(
     command: string,
     source: string = 'user',
     description: string = '',
     workingDirectory?: string,
+    idempotencyKey?: string,
   ): PendingCommand {
+    if (idempotencyKey) {
+      this.pruneIdempotencyKeys();
+      const existing = this.seenIdempotencyKeys.get(idempotencyKey);
+      if (existing) {
+        const existingCmd = this.pendingCommands.get(existing.commandId);
+        if (existingCmd) {
+          logEvent('info', 'command.duplicate_suppressed', {
+            commandId: existingCmd.commandId,
+            idempotencyKey,
+            source,
+          });
+          return existingCmd;
+        }
+      }
+    }
+
     const commandId = uuidv4();
     const cwd = workingDirectory ??
       vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
@@ -100,12 +148,20 @@ export class CommandManager {
       riskLevel: assessRisk(command),
       status: 'pending',
       createdAt: new Date().toISOString(),
+      idempotencyKey,
     };
 
     this.pendingCommands.set(commandId, pending);
+    if (idempotencyKey) {
+      this.seenIdempotencyKeys.set(idempotencyKey, {
+        commandId,
+        expiresAt: Date.now() + this.idempotencyTtlMs,
+      });
+    }
+
+    this.startApprovalTimer(commandId);
     this._onCommandsChanged.fire();
 
-    // Send to bridge for mobile approval
     this.bridge.sendPendingCommand({
       commandId: pending.commandId,
       command: pending.command,
@@ -115,40 +171,153 @@ export class CommandManager {
       riskLevel: pending.riskLevel,
     });
 
-    logger.info(`Command submitted for approval: [${pending.riskLevel}] ${command}`);
+    logEvent('info', 'command.submitted', {
+      sessionId: this.bridge.session?.sessionId,
+      commandId: pending.commandId,
+      riskLevel: pending.riskLevel,
+      source,
+      idempotencyKey,
+    });
 
-    // If approval not required, auto-approve
+    // Auto-approve ONLY when requireApproval is disabled AND risk is not high
     const config = vscode.workspace.getConfiguration('ai-bridge');
-    if (!config.get<boolean>('requireApproval', true)) {
-      this.executeCommand(commandId);
+    const requireApproval = config.get<boolean>('requireApproval', true);
+    if (!requireApproval && pending.riskLevel !== 'high') {
+      this.approveCommand(commandId, 'auto-policy');
     }
 
     return pending;
   }
 
   /**
-   * Get all pending commands.
+   * Explicitly approve a pending command and start execution.
    */
+  approveCommand(
+    commandId: string,
+    approvedBy: string = 'user',
+    modifications?: string | null,
+  ): boolean {
+    const cmd = this.pendingCommands.get(commandId);
+    if (!cmd) {
+      logEvent('warn', 'approval.rejected', { commandId, reason: 'not_found' });
+      return false;
+    }
+
+    if (cmd.status !== 'pending') {
+      logEvent('warn', 'approval.rejected', {
+        commandId,
+        status: cmd.status,
+        reason: 'not_pending',
+      });
+      return false;
+    }
+
+    this.clearApprovalTimer(commandId);
+
+    if (modifications && modifications.trim() && modifications !== cmd.command) {
+      cmd.originalCommand = cmd.command;
+      cmd.command = modifications;
+      cmd.riskLevel = assessRisk(cmd.command);
+    }
+
+    cmd.status = 'approved';
+    cmd.approvedBy = approvedBy;
+    cmd.decidedAt = new Date().toISOString();
+    this._onCommandsChanged.fire();
+
+    logEvent('info', 'approval.approved', {
+      sessionId: this.bridge.session?.sessionId,
+      commandId,
+      approvedBy,
+      riskLevel: cmd.riskLevel,
+      modified: !!cmd.originalCommand,
+    });
+
+    this.bridge.sendCommandStatus({ commandId, status: 'approved' });
+    void this.executeCommand(commandId);
+    return true;
+  }
+
+  /**
+   * Explicitly deny a pending command.
+   */
+  denyCommand(commandId: string, deniedBy: string = 'user', reason?: string): boolean {
+    const cmd = this.pendingCommands.get(commandId);
+    if (!cmd) {
+      logEvent('warn', 'approval.rejected', { commandId, reason: 'not_found' });
+      return false;
+    }
+
+    if (cmd.status !== 'pending') {
+      logEvent('warn', 'approval.rejected', {
+        commandId,
+        status: cmd.status,
+        reason: 'not_pending',
+      });
+      return false;
+    }
+
+    this.clearApprovalTimer(commandId);
+    cmd.status = 'denied';
+    cmd.deniedBy = deniedBy;
+    cmd.decisionReason = reason;
+    cmd.decidedAt = new Date().toISOString();
+    this._onCommandsChanged.fire();
+
+    logEvent('info', 'approval.denied', {
+      sessionId: this.bridge.session?.sessionId,
+      commandId,
+      deniedBy,
+      reason,
+    });
+
+    this.bridge.sendCommandStatus({ commandId, status: 'denied', reason });
+    return true;
+  }
+
   getPendingCommands(): PendingCommand[] {
     return Array.from(this.pendingCommands.values()).filter(c => c.status === 'pending');
   }
 
-  /**
-   * Get all commands (any status).
-   */
+  getCommand(commandId: string): PendingCommand | undefined {
+    return this.pendingCommands.get(commandId);
+  }
+
   getAllCommands(): PendingCommand[] {
     return Array.from(this.pendingCommands.values());
   }
 
   /**
-   * Execute an approved command via child_process, streaming output to bridge.
+   * Execute an explicitly approved command once, streaming output via a single spawned process.
    */
   async executeCommand(commandId: string): Promise<void> {
     const cmd = this.pendingCommands.get(commandId);
     if (!cmd) {
-      logger.error(`Command not found: ${commandId}`);
+      logEvent('error', 'command.execution_blocked', { commandId, reason: 'not_found' });
       return;
     }
+
+    // Hard approval gate: unapproved or already-settled/executing commands CANNOT execute
+    if (cmd.status !== 'approved') {
+      logEvent('warn', 'command.execution_blocked', {
+        sessionId: this.bridge.session?.sessionId,
+        commandId,
+        status: cmd.status,
+        reason: `unapproved_status_${cmd.status}`,
+      });
+      return;
+    }
+
+    if (this.inFlightExecutions.has(commandId)) {
+      logEvent('warn', 'command.duplicate_suppressed', {
+        sessionId: this.bridge.session?.sessionId,
+        commandId,
+        reason: 'already_in_flight',
+      });
+      return;
+    }
+
+    this.inFlightExecutions.add(commandId);
 
     // ─── Snapshot & Rollback ───────────────────────────────────
     let snapshotHash: string | undefined;
@@ -160,6 +329,18 @@ export class CommandManager {
       }
     }
 
+    // Re-check status in case command was cancelled while taking snapshot
+    if ((cmd.status as CommandStatus) !== 'approved') {
+      this.inFlightExecutions.delete(commandId);
+      logEvent('info', 'command.execution_aborted', {
+        sessionId: this.bridge.session?.sessionId,
+        commandId,
+        status: cmd.status,
+        reason: 'cancelled_before_spawn',
+      });
+      return;
+    }
+
     cmd.status = 'executing';
     this._onCommandsChanged.fire();
 
@@ -167,165 +348,376 @@ export class CommandManager {
     this.outputSequence.set(commandId, 0);
     this.stderrBuffers.set(commandId, []);
 
-    logger.info(`Executing command: ${cmd.command} in ${cmd.workingDirectory}`);
-
-    // Also show in VS Code terminal for user visibility
-    this.executeInTerminal(cmd);
-
-    // Use child_process for output capture and streaming
-    const childProcess = exec(cmd.command, {
-      cwd: cmd.workingDirectory,
-      shell: this.getShell(),
-      maxBuffer: 10 * 1024 * 1024, // 10 MB
-      timeout: 300000, // 5 min
+    logEvent('info', 'command.execution_started', {
+      sessionId: this.bridge.session?.sessionId,
+      commandId,
+      riskLevel: cmd.riskLevel,
+      approvedBy: cmd.approvedBy,
     });
+
+    this.writeToTerminal(`\r\n$ ${cmd.command}\r\n`, cmd.workingDirectory);
+
+    const shell = this.getShell();
+    const shellArgs = process.platform === 'win32' ? ['/d', '/s', '/c', cmd.command] : ['-c', cmd.command];
+
+    let childProcess: ChildProcess;
+    try {
+      childProcess = spawn(shell, shellArgs, {
+        cwd: cmd.workingDirectory,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      this.inFlightExecutions.delete(commandId);
+      cmd.status = 'failed';
+      cmd.exitCode = -1;
+      cmd.completedAt = new Date().toISOString();
+      this._onCommandsChanged.fire();
+      const duration = Date.now() - startTime;
+      this.bridge.sendCommandComplete({ commandId, exitCode: -1, duration, reason: (err as Error).message });
+      logEvent('error', 'command.failed', {
+        sessionId: this.bridge.session?.sessionId,
+        commandId,
+        durationMs: duration,
+        error: (err as Error).message,
+      });
+      return;
+    }
 
     this.activeProcesses.set(commandId, childProcess);
 
-    childProcess.stdout?.on('data', (data: string) => {
+    let finalized = false;
+    const finalize = (exitCode: number | null, errMessage?: string) => {
+      if (finalized) { return; }
+      finalized = true;
+
+      this.clearExecutionTimers(commandId);
+      this.activeProcesses.delete(commandId);
+      this.inFlightExecutions.delete(commandId);
+
+      const duration = Date.now() - startTime;
+      const term = this.terminationReasons.get(commandId);
+      this.terminationReasons.delete(commandId);
+
+      const code = exitCode ?? -1;
+      const timedOut = term?.type === 'timed_out';
+      const cancelled = term?.type === 'cancelled';
+
+      if (cancelled) {
+        cmd.status = 'cancelled';
+        cmd.decisionReason = term.reason;
+      } else if (timedOut) {
+        cmd.status = 'timed_out';
+        cmd.decisionReason = term.reason;
+      } else {
+        cmd.status = code === 0 ? 'completed' : 'failed';
+      }
+
+      cmd.exitCode = code;
+      cmd.completedAt = new Date().toISOString();
+      this._onCommandsChanged.fire();
+
+      if (!cancelled && !timedOut && code !== 0) {
+        this.proposeFix(cmd);
+      }
+
+      const stderrOutput = this.stderrBuffers.get(commandId)?.join('') || errMessage || '';
+      this.bridge.sendAgentCommandRun({
+        command: cmd.command,
+        exit_code: code,
+        output: stderrOutput,
+        snapshot_hash: snapshotHash,
+      });
+
+      this.outputSequence.delete(commandId);
+      this.stderrBuffers.delete(commandId);
+
+      this.bridge.sendCommandComplete({
+        commandId,
+        exitCode: code,
+        duration,
+        timedOut,
+        cancelled,
+        reason: term?.reason || errMessage,
+      });
+
+      const eventName = cancelled
+        ? 'command.cancelled'
+        : timedOut
+          ? 'command.timed_out'
+          : code === 0
+            ? 'command.completed'
+            : 'command.failed';
+
+      logEvent(code === 0 && !cancelled && !timedOut ? 'info' : 'warn', eventName, {
+        sessionId: this.bridge.session?.sessionId,
+        commandId,
+        exitCode: code,
+        durationMs: duration,
+        reason: term?.reason,
+        error: errMessage,
+      });
+    };
+
+    // Execution watchdog timeout
+    const execTimer = setTimeout(() => {
+      if (finalized) { return; }
+      this.terminationReasons.set(commandId, { type: 'timed_out', reason: 'execution_timeout' });
+      this.writeToTerminal(`\r\n[Timed out after ${this.executionTimeoutMs}ms]\r\n`, cmd.workingDirectory);
+      this.terminateProcess(commandId);
+    }, this.executionTimeoutMs);
+    execTimer.unref?.();
+    this.executionTimers.set(commandId, execTimer);
+
+    childProcess.stdout?.on('data', (data: Buffer | string) => {
+      const text = data.toString();
       const seq = (this.outputSequence.get(commandId) ?? 0) + 1;
       this.outputSequence.set(commandId, seq);
+      this.writeToTerminal(text.replace(/\r?\n/g, '\r\n'), cmd.workingDirectory);
 
       this.bridge.sendCommandOutput({
         commandId,
         stream: 'stdout',
-        data: data.toString(),
+        data: text,
         sequence: seq,
       });
     });
 
-    childProcess.stderr?.on('data', (data: string) => {
+    childProcess.stderr?.on('data', (data: Buffer | string) => {
+      const text = data.toString();
       const seq = (this.outputSequence.get(commandId) ?? 0) + 1;
       this.outputSequence.set(commandId, seq);
+      this.writeToTerminal(text.replace(/\r?\n/g, '\r\n'), cmd.workingDirectory);
 
-      // Accumulate for AI analysis
       const buffer = this.stderrBuffers.get(commandId) || [];
-      buffer.push(data.toString());
-      if (buffer.length > 50) { buffer.shift(); } // Keep last 50 chunks
+      buffer.push(text);
+      if (buffer.length > 50) { buffer.shift(); }
       this.stderrBuffers.set(commandId, buffer);
 
       this.bridge.sendCommandOutput({
         commandId,
         stream: 'stderr',
-        data: data.toString(),
+        data: text,
         sequence: seq,
       });
     });
 
     childProcess.on('close', (exitCode) => {
-      const duration = Date.now() - startTime;
-      const code = exitCode ?? -1;
-
-      cmd.status = code === 0 ? 'completed' : 'failed';
-      this._onCommandsChanged.fire();
-      
-      // ─── Self-Healing ─────────────────────────────────────────
-      if (code !== 0) {
-        this.proposeFix(cmd);
-      }
-
-      this.bridge.sendAgentCommandRun({
-        command: cmd.command,
-        exit_code: code,
-        output: this.stderrBuffers.get(commandId)?.join('') || '',
-        snapshot_hash: snapshotHash,
-      });
-
-      this.activeProcesses.delete(commandId);
-      this.outputSequence.delete(commandId);
-      this.stderrBuffers.delete(commandId);
-
-      this.bridge.sendCommandComplete({ commandId, exitCode: code, duration });
-      logger.info(`Command completed: exit=${code}, duration=${duration}ms`);
+      finalize(exitCode);
     });
 
     childProcess.on('error', (error) => {
-      cmd.status = 'failed';
-      this._onCommandsChanged.fire();
-      this.activeProcesses.delete(commandId);
-
-      this.bridge.sendCommandComplete({
-        commandId,
-        exitCode: -1,
-        duration: Date.now() - startTime,
-      });
-
-      logger.error(`Command execution error: ${error.message}`);
+      finalize(-1, error.message);
     });
   }
 
   /**
-   * Cancel a running command.
+   * Cancel a pending, approved, or executing command.
    */
-  cancelCommand(commandId: string): void {
-    const proc = this.activeProcesses.get(commandId);
-    if (proc) {
-      proc.kill('SIGTERM');
-      this.activeProcesses.delete(commandId);
-      logger.info(`Command killed: ${commandId}`);
+  cancelCommand(commandId: string, reason: string = 'user_cancelled'): boolean {
+    const cmd = this.pendingCommands.get(commandId);
+    if (!cmd) {
+      return false;
     }
 
-    const cmd = this.pendingCommands.get(commandId);
-    if (cmd) {
-      cmd.status = 'denied';
+    this.clearApprovalTimer(commandId);
+
+    if (cmd.status === 'pending' || cmd.status === 'approved') {
+      cmd.status = 'cancelled';
+      cmd.decisionReason = reason;
+      cmd.completedAt = new Date().toISOString();
       this._onCommandsChanged.fire();
+
+      this.bridge.sendCommandStatus({ commandId, status: 'cancelled', reason });
+      this.bridge.sendCommandComplete({
+        commandId,
+        exitCode: -1,
+        duration: 0,
+        cancelled: true,
+        reason,
+      });
+
+      logEvent('info', 'command.cancelled', {
+        sessionId: this.bridge.session?.sessionId,
+        commandId,
+        reason,
+      });
+      return true;
     }
+
+    if (cmd.status === 'executing') {
+      this.terminationReasons.set(commandId, { type: 'cancelled', reason });
+      this.terminateProcess(commandId);
+      return true;
+    }
+
+    return false;
   }
 
   /**
-   * Clean up all resources.
+   * Clean up all resources, timers, and child processes.
    */
   dispose(): void {
+    for (const timer of this.approvalTimers.values()) { clearTimeout(timer); }
+    this.approvalTimers.clear();
+
+    for (const timer of this.executionTimers.values()) { clearTimeout(timer); }
+    this.executionTimers.clear();
+
+    for (const timer of this.killTimers.values()) { clearTimeout(timer); }
+    this.killTimers.clear();
+
     for (const proc of this.activeProcesses.values()) {
-      proc.kill('SIGTERM');
+      try { proc.kill('SIGTERM'); } catch { /* ignore */ }
     }
     this.activeProcesses.clear();
+    this.inFlightExecutions.clear();
 
     for (const term of this.terminals.values()) {
       term.dispose();
     }
     this.terminals.clear();
+    this.terminalWriteEmitter?.dispose();
+    this.terminalWriteEmitter = null;
 
     this._onCommandsChanged.dispose();
   }
 
   // ─── Private Helpers ──────────────────────────────────────────
 
+  private startApprovalTimer(commandId: string): void {
+    this.clearApprovalTimer(commandId);
+    const timer = setTimeout(() => {
+      this.approvalTimers.delete(commandId);
+      const cmd = this.pendingCommands.get(commandId);
+      if (cmd && cmd.status === 'pending') {
+        cmd.status = 'timed_out';
+        cmd.decisionReason = 'approval_timeout';
+        cmd.decidedAt = new Date().toISOString();
+        this._onCommandsChanged.fire();
+
+        this.bridge.sendCommandStatus({ commandId, status: 'timed_out', reason: 'approval_timeout' });
+        logEvent('warn', 'approval.timed_out', {
+          sessionId: this.bridge.session?.sessionId,
+          commandId,
+          timeoutMs: this.approvalTimeoutMs,
+        });
+      }
+    }, this.approvalTimeoutMs);
+    timer.unref?.();
+    this.approvalTimers.set(commandId, timer);
+  }
+
+  private clearApprovalTimer(commandId: string): void {
+    const timer = this.approvalTimers.get(commandId);
+    if (timer) {
+      clearTimeout(timer);
+      this.approvalTimers.delete(commandId);
+    }
+  }
+
+  private clearExecutionTimers(commandId: string): void {
+    const execTimer = this.executionTimers.get(commandId);
+    if (execTimer) {
+      clearTimeout(execTimer);
+      this.executionTimers.delete(commandId);
+    }
+    const killTimer = this.killTimers.get(commandId);
+    if (killTimer) {
+      clearTimeout(killTimer);
+      this.killTimers.delete(commandId);
+    }
+  }
+
+  private terminateProcess(commandId: string): void {
+    const proc = this.activeProcesses.get(commandId);
+    if (!proc) { return; }
+
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      return;
+    }
+
+    const killTimer = setTimeout(() => {
+      this.killTimers.delete(commandId);
+      const active = this.activeProcesses.get(commandId);
+      if (active) {
+        try {
+          active.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, this.killGraceMs);
+    killTimer.unref?.();
+    this.killTimers.set(commandId, killTimer);
+  }
+
+  private pruneIdempotencyKeys(): void {
+    const now = Date.now();
+    for (const [k, v] of this.seenIdempotencyKeys) {
+      if (v.expiresAt < now) {
+        this.seenIdempotencyKeys.delete(k);
+      }
+    }
+  }
+
   private setupBridgeListeners(): void {
     this.bridge.on('command:approve', (payload: CommandApprovePayload) => {
-      const cmd = this.pendingCommands.get(payload.commandId);
-      if (cmd && cmd.status === 'pending') {
-        cmd.status = 'approved';
-
-        // Apply modification if the mobile user changed the command
-        if (payload.modifications) {
-          cmd.command = payload.modifications;
-        }
-
-        this._onCommandsChanged.fire();
-        vscode.window.showInformationMessage(
-          `✅ Command approved: ${cmd.command}`
-        );
-        this.executeCommand(payload.commandId);
+      const accepted = this.approveCommand(
+        payload.commandId,
+        payload.approvedBy || 'mobile-user',
+        payload.modifications,
+      );
+      if (accepted) {
+        const cmd = this.pendingCommands.get(payload.commandId);
+        vscode.window.showInformationMessage(`✅ Command approved: ${cmd?.command ?? payload.commandId}`);
       }
     });
 
     this.bridge.on('command:deny', (payload: CommandDenyPayload) => {
-      const cmd = this.pendingCommands.get(payload.commandId);
-      if (cmd && cmd.status === 'pending') {
-        cmd.status = 'denied';
-        this._onCommandsChanged.fire();
+      const accepted = this.denyCommand(
+        payload.commandId,
+        payload.deniedBy || 'mobile-user',
+        payload.reason,
+      );
+      if (accepted) {
+        const cmd = this.pendingCommands.get(payload.commandId);
         vscode.window.showWarningMessage(
-          `❌ Command denied: ${cmd.command}${payload.reason ? ' — ' + payload.reason : ''}`
+          `❌ Command denied: ${cmd?.command ?? payload.commandId}${payload.reason ? ' — ' + payload.reason : ''}`,
         );
       }
     });
 
+    this.bridge.on('command:cancel', (payload: CommandCancelPayload) => {
+      if (payload?.commandId) {
+        this.cancelCommand(payload.commandId, payload.reason || 'mobile_cancelled');
+      }
+    });
+
     this.bridge.on('command:custom', (payload: CommandCustomPayload) => {
-      // Custom command from mobile → submit it through the standard pipeline
-      // but auto-execute since it came from an authenticated mobile user
-      const pending = this.submitCommand(payload.command, 'mobile', payload.description);
-      this.executeCommand(pending.commandId);
+      const pending = this.submitCommand(
+        payload.command,
+        'mobile',
+        payload.description,
+        undefined,
+        payload.idempotencyKey,
+      );
+
+      // If still pending (requireApproval=true or high risk), prompt local user to approve/deny
+      if (pending.status === 'pending') {
+        vscode.window.showWarningMessage(
+          `Remote command requested: ${pending.command}`,
+          'Allow',
+          'Deny',
+        ).then((choice) => {
+          if (choice === 'Allow') {
+            this.approveCommand(pending.commandId, 'vscode-user');
+          } else if (choice === 'Deny') {
+            this.denyCommand(pending.commandId, 'vscode-user', 'Denied in VS Code');
+          }
+        });
+      }
     });
 
     this.bridge.on('command:rollback-to', async (payload: { hash: string }) => {
@@ -340,26 +732,25 @@ export class CommandManager {
 
   private async takeSnapshot(cmd: PendingCommand): Promise<string | undefined> {
     try {
-      // Check if git is available and repo is initialized
-      await execAsync('git rev-parse --is-inside-work-tree', { cwd: cmd.workingDirectory });
-      
-      // Check for dirty changes
-      const { stdout: status } = await execAsync('git status --porcelain', { cwd: cmd.workingDirectory });
+      await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: cmd.workingDirectory });
+
+      const { stdout: status } = await execFileAsync('git', ['status', '--porcelain'], { cwd: cmd.workingDirectory });
       if (status.trim() === '') {
         logger.info('No changes to snapshot.');
         return undefined;
       }
 
-      // Create a checkpoint commit
-      await execAsync('git add .', { cwd: cmd.workingDirectory });
+      await execFileAsync('git', ['add', '.'], { cwd: cmd.workingDirectory });
       const commitMsg = `HypeCode Snapshot: Before "${cmd.command.slice(0, 30)}..."`;
-      const { stdout: commitOutput } = await execAsync(`git commit -m "${commitMsg}"`, { cwd: cmd.workingDirectory });
-      
+      const { stdout: commitOutput } = await execFileAsync('git', ['commit', '-m', commitMsg], {
+        cwd: cmd.workingDirectory,
+      });
+
       const match = commitOutput.match(/\[.* (.*)\]/);
       if (match) {
         const hash = match[1];
         cmd.metadata = { ...cmd.metadata, snapshotHash: hash };
-        logger.info(`Snapshot taken: ${hash}`);
+        logEvent('info', 'command.snapshot_taken', { commandId: cmd.commandId, hash });
         return hash;
       }
       return undefined;
@@ -368,34 +759,21 @@ export class CommandManager {
     }
   }
 
-  private async performRollback(cmd: PendingCommand): Promise<void> {
-    if (!cmd.metadata?.snapshotHash) {
-      // If no specific hash, try to revert the last commit if it was a HypeCode snapshot
-      const { stdout: lastCommit } = await execAsync('git log -1 --pretty=%B', { cwd: cmd.workingDirectory });
-      if (lastCommit.startsWith('HypeCode Snapshot:')) {
-        await execAsync('git reset --hard HEAD~1', { cwd: cmd.workingDirectory });
-        return;
-      }
-      throw new Error('No snapshot found for this command.');
-    }
-
-    await this.performRollbackTo(cmd.metadata.snapshotHash);
-    logger.info(`Rolled back from snapshot for ${cmd.commandId}`);
-  }
-
   private async performRollbackTo(hash: string): Promise<void> {
-    await execAsync(`git reset --hard ${hash}`, { 
-      cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd() 
+    if (!/^[0-9a-f]{7,40}$/i.test(hash)) {
+      throw new Error(`Invalid git commit hash: ${hash}`);
+    }
+    await execFileAsync('git', ['reset', '--hard', hash], {
+      cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd(),
     });
   }
 
   private proposeFix(cmd: PendingCommand): void {
     const buffer = this.stderrBuffers.get(cmd.commandId) || [];
-    const errorText = buffer.join('').slice(-1000); // Last 1000 chars
+    const errorText = buffer.join('').slice(-1000);
 
     if (!errorText.trim()) { return; }
 
-    // Logic for suggesting fixes
     let fix = '';
     let reason = '';
 
@@ -427,17 +805,29 @@ export class CommandManager {
     }
   }
 
-  private executeInTerminal(cmd: PendingCommand): void {
-    let terminal = this.terminals.get('ai-bridge');
-    if (!terminal || terminal.exitStatus !== undefined) {
-      terminal = vscode.window.createTerminal({
-        name: 'AI Command Bridge',
-        cwd: cmd.workingDirectory,
-      });
-      this.terminals.set('ai-bridge', terminal);
+  private writeToTerminal(text: string, cwd: string): void {
+    try {
+      let terminal = this.terminals.get('ai-bridge');
+      if (!terminal || terminal.exitStatus !== undefined) {
+        this.terminalWriteEmitter?.dispose();
+        this.terminalWriteEmitter = new vscode.EventEmitter<string>();
+        const pty: vscode.Pseudoterminal = {
+          onDidWrite: this.terminalWriteEmitter.event,
+          open: () => {},
+          close: () => {},
+        };
+        terminal = vscode.window.createTerminal({
+          name: 'AI Command Bridge',
+          pty,
+        });
+        this.terminals.set('ai-bridge', terminal);
+      }
+      terminal.show(true);
+      this.terminalWriteEmitter?.fire(text);
+    } catch {
+      // Ignore terminal UI creation errors in headless/test environments
+      void cwd;
     }
-    terminal.show(false);
-    terminal.sendText(cmd.command);
   }
 
   private getShell(): string {

@@ -54,10 +54,14 @@ export function createRouter(sessionManager: SessionManager): Router {
 
     res.json({
       id: session.id,
+      status: session.status,
       createdAt: session.createdAt,
       expiresAt: session.expiresAt,
+      lastActivityAt: session.lastActivityAt,
       extensionConnected: !!session.extensionSocketId,
       mobileConnected: !!session.mobileSocketId,
+      pendingCommandsCount: sessionManager.getPendingCommands(session.id).length,
+      pendingApprovalsCount: sessionManager.getPendingApprovals(session.id).length,
     });
   });
 

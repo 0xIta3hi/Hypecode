@@ -58,6 +58,8 @@ export const STATUS_LABELS = {
   pending:    '⏳ Pending',
   approved:   '✓  Approved',
   denied:     '✗  Denied',
+  timed_out:  '⏱  Timed Out',
+  cancelled:  '⊘  Cancelled',
   executing:  '⚙  Executing',
   completed:  '✓  Completed',
   failed:     '✗  Failed',

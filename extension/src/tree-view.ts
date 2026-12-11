@@ -12,6 +12,8 @@ const STATUS_ICONS: Record<string, string> = {
   pending: '$(clock)',
   approved: '$(check)',
   denied: '$(x)',
+  timed_out: '$(watch)',
+  cancelled: '$(circle-slash)',
   executing: '$(loading~spin)',
   completed: '$(pass)',
   failed: '$(error)',

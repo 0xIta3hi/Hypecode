@@ -80,3 +80,58 @@ export const logger = {
     }
   },
 };
+
+export interface StructuredLogFields {
+  sessionId?: string;
+  commandId?: string;
+  approvalId?: string;
+  idempotencyKey?: string;
+  clientType?: string;
+  socketId?: string;
+  riskLevel?: string;
+  status?: string;
+  durationMs?: number;
+  exitCode?: number | null;
+  reason?: string;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export function logEvent(
+  level: LogLevel,
+  event: string,
+  fields: StructuredLogFields = {},
+): void {
+  if (!shouldLog(level)) {
+    return;
+  }
+
+  const record = {
+    timestamp: new Date().toISOString(),
+    level,
+    component: 'cli',
+    event,
+    ...fields,
+  };
+
+  if (process.env.HYPECODE_JSON_LOGS === '1') {
+    const out = JSON.stringify(record);
+    if (level === 'error') {
+      console.error(out);
+    } else {
+      console.log(out);
+    }
+    return;
+  }
+
+  const line = `[${record.event}] ${JSON.stringify(fields)}`;
+  if (level === 'error') {
+    logger.error(line);
+  } else if (level === 'warn') {
+    logger.warn(line);
+  } else if (level === 'debug') {
+    logger.debug(line);
+  } else {
+    logger.info(line);
+  }
+}

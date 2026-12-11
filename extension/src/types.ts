@@ -14,6 +14,8 @@ export type CommandStatus =
   | 'pending'
   | 'approved'
   | 'denied'
+  | 'timed_out'
+  | 'cancelled'
   | 'executing'
   | 'completed'
   | 'failed';
@@ -23,12 +25,20 @@ export type CommandStatus =
 export interface PendingCommand {
   commandId: string;
   command: string;
+  originalCommand?: string;
   source: string;
   description: string;
   workingDirectory: string;
   riskLevel: RiskLevel;
   status: CommandStatus;
   createdAt: string;
+  decidedAt?: string;
+  completedAt?: string;
+  approvedBy?: string;
+  deniedBy?: string;
+  decisionReason?: string;
+  exitCode?: number;
+  idempotencyKey?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -39,6 +49,7 @@ export interface MessageEnvelope<T = unknown> {
   type: string;
   sessionId: string;
   timestamp: string;
+  idempotencyKey?: string;
   payload: T;
 }
 
@@ -77,6 +88,20 @@ export interface CommandCompletePayload {
   commandId: string;
   exitCode: number;
   duration: number;
+  timedOut?: boolean;
+  cancelled?: boolean;
+  reason?: string;
+}
+
+export interface CommandCancelPayload {
+  commandId: string;
+  reason?: string;
+}
+
+export interface CommandStatusPayload {
+  commandId: string;
+  status: CommandStatus;
+  reason?: string;
 }
 
 export interface CommandSuggestFixPayload {
@@ -93,6 +118,7 @@ export interface CommandRollbackPayload {
 export interface CommandCustomPayload {
   command: string;
   description: string;
+  idempotencyKey?: string;
 }
 
 export interface SessionPairPayload {
@@ -126,6 +152,7 @@ export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'pai
 export interface SessionInfo {
   sessionId: string;
   pairingCode: string;
+  reconnectToken?: string;
   connectedAt: string;
   mobileConnected: boolean;
 }

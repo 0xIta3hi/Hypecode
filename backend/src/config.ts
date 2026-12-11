@@ -24,4 +24,7 @@ export const config = {
     : (process.env.CORS_ORIGINS ?? 'http://localhost:3000,http://localhost:8081,http://localhost:19006').split(','),
   logLevel: process.env.LOG_LEVEL ?? 'info',
   sessionExpiry: parseInt(process.env.SESSION_EXPIRY || '86400', 10) || 86400,
+  reconnectGraceMs: parseInt(process.env.RECONNECT_GRACE_MS || '300000', 10) || 300_000,
+  approvalTimeoutMs: parseInt(process.env.APPROVAL_TIMEOUT_MS || '120000', 10) || 120_000,
+  idempotencyTtlMs: parseInt(process.env.IDEMPOTENCY_TTL_MS || '600000', 10) || 600_000,
 } as const;

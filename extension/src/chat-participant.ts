@@ -13,8 +13,9 @@ import * as os from 'os';
 import * as fs from 'fs';
 import { exec, spawn, ChildProcess } from 'child_process';
 import { promisify } from 'util';
+import { v4 as uuidv4 } from 'uuid';
 import { BridgeClient } from './bridge-client';
-import { logger } from './logger';
+import { logEvent, logger } from './logger';
 import {
   buildSystemPrompt,
   getModelTierInfo,
@@ -238,6 +239,7 @@ async function execTool(
   input: Record<string, string>,
   report: ToolReport,
   bridge: BridgeClient,
+  cancellationToken?: vscode.CancellationToken,
 ): Promise<string> {
   try {
     // ── create_file ──────────────────────────────────────────────
@@ -280,29 +282,73 @@ async function execTool(
       const desc = description || '';
       report.start(command + (desc ? ' — ' + desc : ''));
 
-      // Ask for user approval via BOTH mobile and VS Code webview
-      const approvalId = 'approval-' + Date.now();
-      const decision = await bridge.requestCommandApproval(approvalId, command, desc);
-      if (decision !== 'allow') {
-        report.error(command, 'Denied by user');
-        return 'Command denied by user. Try a different approach or ask the user for guidance.';
+      if (cancellationToken?.isCancellationRequested) {
+        report.error(command, 'Cancelled');
+        return 'Command cancelled before approval.';
       }
 
-      const root = workspaceRoot();
+      const abortController = new AbortController();
+      const cancelSub = cancellationToken?.onCancellationRequested(() => {
+        abortController.abort();
+      });
+
+      const approvalId = uuidv4();
       try {
-        const { stdout, stderr } = await execAsync(command, {
-          cwd: root, timeout: 120_000, maxBuffer: 2 * 1024 * 1024,
+        // Ask for user approval via BOTH mobile and VS Code webview
+        const decision = await bridge.requestCommandApproval(approvalId, command, desc, {
+          signal: abortController.signal,
         });
-        const output = (stdout + stderr).trim();
-        refreshExplorer();
-        report.done(command, output.slice(0, 300) || '(no output)');
-        return 'Command output:\n' + output;
-      } catch (e: unknown) {
-        const err = e as { stdout?: string; stderr?: string; message?: string };
-        const out = ((err.stdout ?? '') + (err.stderr ?? '')).trim() || (err.message ?? 'unknown error');
-        refreshExplorer();
-        report.error(command, out.slice(0, 300));
-        return 'Command failed: ' + out;
+        if (cancellationToken?.isCancellationRequested || abortController.signal.aborted) {
+          report.error(command, 'Cancelled');
+          logEvent('info', 'command.cancelled', { approvalId, reason: 'chat_cancelled_during_approval' });
+          return 'Command cancelled by user.';
+        }
+        if (decision !== 'allow') {
+          report.error(command, 'Denied by user');
+          logEvent('info', 'command.execution_blocked', { approvalId, reason: 'denied_or_timed_out' });
+          return 'Command denied by user. Try a different approach or ask the user for guidance.';
+        }
+
+        const root = workspaceRoot();
+        const startTime = Date.now();
+        logEvent('info', 'command.execution_started', { approvalId, source: 'chat_tool' });
+        try {
+          const { stdout, stderr } = await execAsync(command, {
+            cwd: root,
+            timeout: 120_000,
+            maxBuffer: 2 * 1024 * 1024,
+            signal: abortController.signal,
+          });
+          const output = (stdout + stderr).trim();
+          refreshExplorer();
+          report.done(command, output.slice(0, 300) || '(no output)');
+          logEvent('info', 'command.completed', {
+            approvalId,
+            durationMs: Date.now() - startTime,
+            exitCode: 0,
+          });
+          return 'Command output:\n' + output;
+        } catch (e: unknown) {
+          const err = e as { stdout?: string; stderr?: string; message?: string; name?: string; killed?: boolean; code?: number };
+          const durationMs = Date.now() - startTime;
+          if (abortController.signal.aborted || err.name === 'AbortError') {
+            report.error(command, 'Cancelled');
+            logEvent('info', 'command.cancelled', { approvalId, durationMs });
+            return 'Command cancelled by user.';
+          }
+          const out = ((err.stdout ?? '') + (err.stderr ?? '')).trim() || (err.message ?? 'unknown error');
+          refreshExplorer();
+          report.error(command, out.slice(0, 300));
+          logEvent('warn', err.killed ? 'command.timed_out' : 'command.failed', {
+            approvalId,
+            durationMs,
+            exitCode: err.code ?? -1,
+            error: err.message,
+          });
+          return 'Command failed: ' + out;
+        }
+      } finally {
+        cancelSub?.dispose();
       }
     }
 
@@ -1104,7 +1150,7 @@ export function setupMobileProxy(bridge: BridgeClient): ProxyApi {
             toolActionLog.push({ tool: tc.name, title, status: 'error', detail });
           },
         };
-        let result = await execTool(tc.name, tc.input, report, bridge);
+        let result = await execTool(tc.name, tc.input, report, bridge, tokenSrc.token);
         if (result.length > 5000) {
           result = result.slice(0, 5000) + '\n…(truncated)';
         }
@@ -1132,6 +1178,9 @@ export function setupMobileProxy(bridge: BridgeClient): ProxyApi {
 
   type ChatMode = 'agent' | 'ask' | 'plan';
 
+  const seenMessageIds = new Set<string>();
+  const MAX_SEEN_IDS = 500;
+
   async function handleMessage(payload: {
     message: string;
     id: string;
@@ -1142,6 +1191,21 @@ export function setupMobileProxy(bridge: BridgeClient): ProxyApi {
     cliModel?: string;
     terminalKey?: string;
   }) {
+    if (payload?.id) {
+      if (seenMessageIds.has(payload.id)) {
+        logEvent('info', 'chat.duplicate_suppressed', {
+          messageId: payload.id,
+          source: payload.source,
+        });
+        return;
+      }
+      seenMessageIds.add(payload.id);
+      if (seenMessageIds.size > MAX_SEEN_IDS) {
+        const oldest = seenMessageIds.values().next().value;
+        if (oldest) { seenMessageIds.delete(oldest); }
+      }
+    }
+
     if (payload.preset === 'copilot-cli') {
       const action = payload.action || '';
 
@@ -1216,6 +1280,10 @@ export function setupMobileProxy(bridge: BridgeClient): ProxyApi {
 
     try {
       const model = await pickModel();
+      if (runId !== activeRunId) {
+        logEvent('info', 'chat.superseded', { runId, activeRunId });
+        return;
+      }
       if (!model) {
         sendError('No language model available. Sign in to GitHub Copilot.');
         return;

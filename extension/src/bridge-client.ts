@@ -2,13 +2,14 @@
  * AI Command Bridge — Bridge Client
  *
  * WebSocket client that connects to the backend bridge server via Socket.IO.
- * Handles authentication, session pairing, and message relay.
+ * Handles authentication, session pairing/resumption, queued critical relays,
+ * and hardened command approval workflows.
  */
 
 import { io, Socket } from 'socket.io-client';
 import { v4 as uuidv4 } from 'uuid';
 import { EventEmitter } from 'events';
-import { logger } from './logger';
+import { logEvent, logger } from './logger';
 import type {
   MessageEnvelope,
   ConnectionState,
@@ -16,11 +17,25 @@ import type {
   CommandPendingPayload,
   CommandOutputPayload,
   CommandCompletePayload,
+  CommandStatusPayload,
   CommandSuggestFixPayload,
-  CommandRollbackPayload,
   LogEntryPayload,
 } from './types';
 import type { FileChangeEvent } from './file-watcher';
+
+export interface ApprovalRequestOptions {
+  timeoutMs?: number;
+  rebroadcastMs?: number;
+  signal?: AbortSignal;
+}
+
+const QUEUEABLE_EVENTS = new Set([
+  'command:pending',
+  'command:complete',
+  'command:status',
+  'chat:command-approval-settled',
+  'agent:command-run',
+]);
 
 export class BridgeClient extends EventEmitter {
   private socket: Socket | null = null;
@@ -28,6 +43,12 @@ export class BridgeClient extends EventEmitter {
   private _session: SessionInfo | null = null;
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 10;
+  private _approvalBuffer = new Map<string, string>();
+  private _settledApprovals = new Map<string, number>();
+  private _outboundQueue: Array<{ type: string; envelope: MessageEnvelope }> = [];
+  private readonly maxQueueSize = 100;
+  private serverUrl = '';
+  private apiKey = '';
 
   get state(): ConnectionState {
     return this._state;
@@ -50,11 +71,24 @@ export class BridgeClient extends EventEmitter {
       return;
     }
 
+    if (this.socket) {
+      this.socket.removeAllListeners();
+      this.socket.disconnect();
+      this.socket = null;
+    }
+
+    this.serverUrl = serverUrl;
+    this.apiKey = apiKey;
     this.setState('connecting');
     logger.info(`Connecting to bridge server: ${serverUrl}`);
 
     this.socket = io(serverUrl, {
-      auth: { apiKey },
+      auth: {
+        apiKey,
+        ...(this._session?.sessionId && this._session?.reconnectToken
+          ? { sessionId: this._session.sessionId, reconnectToken: this._session.reconnectToken }
+          : {}),
+      },
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: this.maxReconnectAttempts,
@@ -67,7 +101,7 @@ export class BridgeClient extends EventEmitter {
   }
 
   /**
-   * Disconnect from the bridge server.
+   * Disconnect from the bridge server intentionally (clears session state).
    */
   disconnect(): void {
     if (this.socket) {
@@ -76,64 +110,45 @@ export class BridgeClient extends EventEmitter {
       this.socket = null;
     }
     this._session = null;
+    this._outboundQueue = [];
+    this._approvalBuffer.clear();
+    this._settledApprovals.clear();
     this.setState('disconnected');
-    logger.info('Disconnected from bridge server');
+    logEvent('info', 'session.client_disconnected');
   }
 
-  /**
-   * Send a pending command to the bridge for mobile approval.
-   */
   sendPendingCommand(payload: CommandPendingPayload): void {
     this.sendMessage('command:pending', payload);
   }
 
-  /**
-   * Stream command output to the bridge.
-   */
   sendCommandOutput(payload: CommandOutputPayload): void {
     this.sendMessage('command:output', payload);
   }
 
-  /**
-   * Send command completion notification.
-   */
   sendCommandComplete(payload: CommandCompletePayload): void {
     this.sendMessage('command:complete', payload);
   }
 
-  /**
-   * Send a fix suggestion for a failed command.
-   */
+  sendCommandStatus(payload: CommandStatusPayload): void {
+    this.sendMessage('command:status', payload);
+  }
+
   sendCommandSuggestFix(payload: CommandSuggestFixPayload): void {
     this.sendMessage('command:suggest_fix', payload);
   }
 
-  /**
-   * Send a log entry to the bridge.
-   */
   sendLog(payload: LogEntryPayload): void {
     this.sendMessage('log:entry', payload);
   }
 
-  /**
-   * Send a command execution event to the bridge (for context switching and timeline).
-   */
   sendAgentCommandRun(payload: { command: string; exit_code: number; output: string; snapshot_hash?: string }): void {
     this.sendMessage('agent:command-run', payload);
   }
 
-  /**
-   * Send a file change event to the bridge (for context switching).
-   * Includes diff and SHA256 hashes of before/after content.
-   */
   sendFileChange(payload: FileChangeEvent): void {
     this.sendMessage('agent:file-change', payload);
   }
 
-  /**
-   * Initialize an agent session for context switching.
-   * Should be called once when the extension first connects.
-   */
   initializeAgentSession(projectRoot: string, activeAgent: string): void {
     this.sendMessage('agent:init-session', {
       projectRoot,
@@ -141,45 +156,25 @@ export class BridgeClient extends EventEmitter {
     });
   }
 
-  /**
-   * Send a chat message (user or assistant) to mobile.
-   * Also emits locally so the VS Code webview panel can display it.
-   */
   sendChatMessage(payload: { id: string; role: string; content: string; timestamp: string; source: string; toolActions?: unknown[] }): void {
     this.sendMessage('chat:message', payload);
     this.emit('local:chat:message', payload);
   }
 
-  /**
-   * Stream a chunk of an assistant response to mobile.
-   * Also emits locally so the VS Code webview panel can display it.
-   */
   sendChatStream(payload: { chunk: string; timestamp: string; replace?: boolean; streamKind?: string }): void {
     this.sendMessage('chat:stream', payload);
     this.emit('local:chat:stream', payload);
   }
 
-  /**
-   * Signal end of a streamed assistant response.
-   * Also emits locally so the VS Code webview panel can display it.
-   * Includes per-prompt credit info (modelMultiplier, creditCost) when available.
-   */
   sendChatStreamEnd(payload: { timestamp: string; modelId?: string; modelFamily?: string; modelMultiplier?: number; creditCost?: string }): void {
     this.sendMessage('chat:stream-end', payload);
     this.emit('local:chat:stream-end', payload);
   }
 
-  /**
-   * Send an AI-extracted command to mobile (shows in Commands tab for one-tap execute).
-   */
   sendChatCommand(payload: { command: string; description: string; source: string; timestamp: string }): void {
     this.sendMessage('chat:command', payload);
   }
 
-  /**
-   * Send a structured tool action event to webview and mobile.
-   * Used by the agentic loop to report tool progress.
-   */
   sendToolAction(payload: { tool: string; status: string; title: string; detail?: string; subItems?: Array<{ label: string; detail?: string }> }): void {
     const event = { ...payload, timestamp: new Date().toISOString() };
     this.sendMessage('chat:tool-action', event);
@@ -188,166 +183,174 @@ export class BridgeClient extends EventEmitter {
 
   /**
    * Request command approval from BOTH mobile and VS Code webview.
-   * Returns a promise that resolves to 'allow' or 'deny'.
-   * Whichever side responds first wins.
-   *
-   * Reliability features:
-   * - Checks a pre-arrival buffer for responses that came before the listener was set up
-   * - Re-broadcasts the approval request every 8 seconds so mobile can re-approve
-   * - Sends a cancellation notice on settlement so mobile clears the approval card
+   * Fail-closed: timeout, cancellation, or invalid responses resolve to 'deny'.
    */
-  requestCommandApproval(approvalId: string, command: string, description?: string): Promise<'allow' | 'deny'> {
+  requestCommandApproval(
+    approvalId: string,
+    command: string,
+    description?: string,
+    options: ApprovalRequestOptions = {},
+  ): Promise<'allow' | 'deny'> {
+    const timeoutMs = options.timeoutMs ?? 120_000;
+    const rebroadcastMs = options.rebroadcastMs ?? 8_000;
+
+    if (options.signal?.aborted) {
+      logEvent('info', 'approval.cancelled', {
+        sessionId: this._session?.sessionId,
+        approvalId,
+        reason: 'already_aborted',
+      });
+      return Promise.resolve('deny');
+    }
+
     return new Promise((resolve) => {
       let settled = false;
       const payload = { approvalId, command, description: description || '', timestamp: new Date().toISOString() };
 
-      const settle = (decision: 'allow' | 'deny') => {
-        if (settled) { return; }
-        settled = true;
-        cleanup();
-        // Notify mobile that this approval is settled (so it clears the card)
-        this.sendMessage('chat:command-approval-settled', { approvalId, decision });
-        this.emit('local:chat:command-approval-settled', { approvalId, decision });
-        resolve(decision);
-      };
-
-      const onResponse = (resp: { approvalId: string; decision: string }) => {
-        if (settled || resp.approvalId !== approvalId) { return; }
-        settle(resp.decision === 'allow' ? 'allow' : 'deny');
-      };
-
-      // Listen for response from mobile (via socket) and webview (via local emit)
-      this.on('chat:command-response', onResponse);
-      this.on('local:command-response', onResponse);
-
-      // Check if a response already arrived before this listener was set up
-      const buffered = this._approvalBuffer.get(approvalId);
-      if (buffered) {
-        this._approvalBuffer.delete(approvalId);
-        logger.info(`Found buffered approval response for ${approvalId}: ${buffered}`);
-        settle(buffered === 'allow' ? 'allow' : 'deny');
-        return;
-      }
-
       const cleanup = () => {
         this.removeListener('chat:command-response', onResponse);
         this.removeListener('local:command-response', onResponse);
+        options.signal?.removeEventListener('abort', onAbort);
         clearTimeout(timer);
         clearInterval(rebroadcast);
       };
 
-      // Auto-deny after 120 seconds (extended from 60s to give retries time)
-      const timer = setTimeout(() => {
-        settle('deny');
-      }, 120_000);
+      const settle = (decision: 'allow' | 'deny', reason: string) => {
+        if (settled) { return; }
+        settled = true;
+        cleanup();
+        this._approvalBuffer.delete(approvalId);
+        this.markApprovalSettled(approvalId);
 
-      // Re-broadcast approval request every 8 seconds so mobile gets another chance
+        logEvent('info', decision === 'allow' ? 'approval.approved' : 'approval.denied', {
+          sessionId: this._session?.sessionId,
+          approvalId,
+          decision,
+          reason,
+        });
+
+        this.sendMessage('chat:command-approval-settled', { approvalId, decision, reason });
+        this.emit('local:chat:command-approval-settled', { approvalId, decision, reason });
+        resolve(decision);
+      };
+
+      const onResponse = (resp: { approvalId?: string; decision?: string }) => {
+        if (settled || resp?.approvalId !== approvalId) { return; }
+        settle(resp.decision === 'allow' ? 'allow' : 'deny', 'user');
+      };
+
+      const onAbort = () => {
+        logEvent('info', 'approval.cancelled', {
+          sessionId: this._session?.sessionId,
+          approvalId,
+          reason: 'signal_aborted',
+        });
+        settle('deny', 'cancelled');
+      };
+
+      this.on('chat:command-response', onResponse);
+      this.on('local:command-response', onResponse);
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const buffered = this._approvalBuffer.get(approvalId);
+      if (buffered !== undefined) {
+        this._approvalBuffer.delete(approvalId);
+        logger.info(`Found buffered approval response for ${approvalId}: ${buffered}`);
+        settle(buffered === 'allow' ? 'allow' : 'deny', 'buffered');
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        logEvent('warn', 'approval.timed_out', {
+          sessionId: this._session?.sessionId,
+          approvalId,
+          timeoutMs,
+        });
+        settle('deny', 'timeout');
+      }, timeoutMs);
+
       const rebroadcast = setInterval(() => {
         if (settled) { return; }
         logger.debug(`Re-broadcasting approval request: ${approvalId}`);
         this.sendMessage('chat:command-approval', { ...payload, retry: true });
         this.emit('local:chat:command-approval', { ...payload, retry: true });
-      }, 8_000);
+      }, rebroadcastMs);
 
-      // Send to mobile via socket
+      logEvent('info', 'approval.requested', {
+        sessionId: this._session?.sessionId,
+        approvalId,
+      });
+
       this.sendMessage('chat:command-approval', payload);
-      // Send to webview via local event
       this.emit('local:chat:command-approval', payload);
     });
   }
 
-  /**
-   * Buffer for approval responses that arrive before the listener is set up.
-   * Maps approvalId → decision string.
-   */
-  private _approvalBuffer = new Map<string, string>();
-
-  /**
-   * Called from setupEventHandlers to buffer early approval responses.
-   */
-  private _bufferApprovalResponse(resp: { approvalId: string; decision: string }): void {
-    // Only buffer if nobody is listening for this specific approvalId yet
-    // (i.e., requestCommandApproval hasn't been called yet)
-    this._approvalBuffer.set(resp.approvalId, resp.decision);
-    // Auto-expire buffer entries after 30 seconds
-    setTimeout(() => { this._approvalBuffer.delete(resp.approvalId); }, 30_000);
+  private markApprovalSettled(approvalId: string): void {
+    this._settledApprovals.set(approvalId, Date.now() + 300_000);
+    if (this._settledApprovals.size > 500) {
+      const oldest = this._settledApprovals.keys().next().value;
+      if (oldest) { this._settledApprovals.delete(oldest); }
+    }
   }
 
-  /**
-   * Trigger a chat message originating from the VS Code webview panel.
-   * Handled by the same mobile proxy logic as mobile messages.
-   */
+  private isApprovalSettled(approvalId: string): boolean {
+    const exp = this._settledApprovals.get(approvalId);
+    if (!exp) { return false; }
+    if (exp < Date.now()) {
+      this._settledApprovals.delete(approvalId);
+      return false;
+    }
+    return true;
+  }
+
+  private _bufferApprovalResponse(resp: { approvalId: string; decision: string }): void {
+    if (this.isApprovalSettled(resp.approvalId)) {
+      return;
+    }
+    const normalized = resp.decision === 'allow' ? 'allow' : 'deny';
+    this._approvalBuffer.set(resp.approvalId, normalized);
+    setTimeout(() => { this._approvalBuffer.delete(resp.approvalId); }, 30_000).unref?.();
+  }
+
   triggerVSCodeMessage(message: string, mode: 'agent' | 'ask' | 'plan' = 'agent'): void {
-    const id = `vscode-${Date.now()}`;
+    const id = `vscode-${Date.now()}-${uuidv4().slice(0, 8)}`;
     this.emit('chat:mobile-message', { message, id, source: 'vscode', mode });
   }
 
-  /**
-   * Broadcast a mode change to both mobile (via socket) and webview (via local event).
-   */
   sendModeChange(mode: 'agent' | 'ask' | 'plan'): void {
     this.sendMessage('chat:mode-change', { mode });
     this.emit('local:mode-change', { mode });
   }
 
-  /**
-   * Cancel the currently running model task.
-   * Broadcasts to mobile and emits locally so chat-participant can abort immediately.
-   */
   cancelCurrentTask(): void {
     this.sendMessage('chat:cancel-current', { timestamp: new Date().toISOString() });
     this.emit('local:cancel-current', { source: 'vscode' });
   }
 
-  /**
-   * Change the active AI model preference.
-   * Emits locally so chat-participant.ts picks it up.
-   */
   selectModel(modelId: string): void {
     this.emit('chat:select-model', modelId);
   }
 
-  /**
-   * Request the list of available models (answered via local:models event).
-   */
   requestModelList(): void {
     this.emit('chat:request-models');
   }
 
-  /**
-   * Send the model list to BOTH the local webview (local:models) and mobile (chat:models socket).
-   */
   sendModelList(models: Array<{ id: string; name: string; family: string }>, activeId: string): void {
     const data = { models, active: activeId };
     this.emit('local:models', data);
     this.sendMessage('chat:models', data);
   }
 
-  // ─── CLI Session Events ──────────────────────────────────────
-
-  /**
-   * Send CLI output to mobile.
-   */
   sendCLIOutput(payload: { sessionId: string; data: string; timestamp: string; stream: string }): void {
     this.sendMessage('cli:output', payload);
   }
 
-  /**
-   * Send CLI status update to mobile.
-   */
   sendCLIStatus(payload: { sessionId: string; running: boolean; exitCode?: number; error?: string }): void {
     this.sendMessage('cli:status', payload);
   }
 
-  /**
-   * Send a typed message envelope to the bridge server.
-   */
   private sendMessage<T>(type: string, payload: T): void {
-    if (!this.socket?.connected) {
-      logger.error(`Cannot send ${type}: not connected`);
-      return;
-    }
-
     const envelope: MessageEnvelope<T> = {
       id: uuidv4(),
       type,
@@ -356,24 +359,60 @@ export class BridgeClient extends EventEmitter {
       payload,
     };
 
+    if (!this.socket?.connected) {
+      if (QUEUEABLE_EVENTS.has(type)) {
+        if (this._outboundQueue.length >= this.maxQueueSize) {
+          this._outboundQueue.shift();
+        }
+        this._outboundQueue.push({ type, envelope });
+        logEvent('debug', 'bridge.message_queued', { type, queueSize: this._outboundQueue.length });
+      } else {
+        logger.debug(`Skipped ${type}: not connected`);
+      }
+      return;
+    }
+
     this.socket.emit(type, envelope);
     logger.debug(`Sent: ${type}`, envelope.id);
   }
 
-  /**
-   * Set up Socket.IO event handlers.
-   */
+  private flushOutboundQueue(): void {
+    if (!this.socket?.connected || this._outboundQueue.length === 0) {
+      return;
+    }
+    const items = this._outboundQueue.splice(0, this._outboundQueue.length);
+    for (const item of items) {
+      item.envelope.sessionId = this._session?.sessionId ?? item.envelope.sessionId;
+      this.socket.emit(item.type, item.envelope);
+    }
+    logEvent('info', 'bridge.queue_flushed', {
+      sessionId: this._session?.sessionId,
+      count: items.length,
+    });
+  }
+
+  private syncSocketAuth(): void {
+    if (!this.socket) { return; }
+    this.socket.auth = {
+      apiKey: this.apiKey,
+      ...(this._session?.sessionId && this._session?.reconnectToken
+        ? { sessionId: this._session.sessionId, reconnectToken: this._session.reconnectToken }
+        : {}),
+    };
+  }
+
   private setupEventHandlers(): void {
-    if (!this.socket) {return;}
+    if (!this.socket) { return; }
 
     this.socket.on('connect', () => {
       this.reconnectAttempts = 0;
-      this.setState('connected');
-      logger.info('Connected to bridge server');
+      this.setState(this._session?.mobileConnected ? 'paired' : 'connected');
+      logEvent('info', 'session.connected', { sessionId: this._session?.sessionId });
+      this.flushOutboundQueue();
     });
 
     this.socket.on('disconnect', (reason) => {
-      logger.warn(`Disconnected: ${reason}`);
+      logEvent('warn', 'session.disconnected', { sessionId: this._session?.sessionId, reason });
       if (reason !== 'io client disconnect') {
         this.setState('connecting');
       } else {
@@ -383,7 +422,11 @@ export class BridgeClient extends EventEmitter {
 
     this.socket.on('connect_error', (error) => {
       this.reconnectAttempts++;
-      logger.error(`Connection error (attempt ${this.reconnectAttempts}): ${error.message}`);
+      logEvent('error', 'session.connect_error', {
+        sessionId: this._session?.sessionId,
+        attempt: this.reconnectAttempts,
+        error: error.message,
+      });
 
       if (this.reconnectAttempts >= this.maxReconnectAttempts) {
         this.setState('disconnected');
@@ -391,16 +434,38 @@ export class BridgeClient extends EventEmitter {
       }
     });
 
-    // Session events
-    this.socket.on('session:created', (data: { sessionId: string; pairingCode: string }) => {
+    this.socket.on('session:created', (data: { sessionId: string; pairingCode: string; reconnectToken?: string }) => {
       this._session = {
         sessionId: data.sessionId,
         pairingCode: data.pairingCode,
+        reconnectToken: data.reconnectToken,
         connectedAt: new Date().toISOString(),
         mobileConnected: false,
       };
-      logger.info(`Session created: ${data.sessionId}, pairing code: ${data.pairingCode}`);
+      this.syncSocketAuth();
+      logEvent('info', 'session.created', {
+        sessionId: data.sessionId,
+        pairingCode: data.pairingCode,
+      });
       this.emit('session:created', this._session);
+    });
+
+    this.socket.on('session:resumed', (data: { sessionId: string; pairingCode: string; reconnectToken?: string; mobileConnected?: boolean }) => {
+      this._session = {
+        sessionId: data.sessionId,
+        pairingCode: data.pairingCode,
+        reconnectToken: data.reconnectToken ?? this._session?.reconnectToken,
+        connectedAt: this._session?.connectedAt ?? new Date().toISOString(),
+        mobileConnected: !!data.mobileConnected,
+      };
+      this.syncSocketAuth();
+      this.setState(data.mobileConnected ? 'paired' : 'connected');
+      logEvent('info', 'session.resumed', {
+        sessionId: data.sessionId,
+        mobileConnected: !!data.mobileConnected,
+      });
+      this.flushOutboundQueue();
+      this.emit('session:resumed', this._session);
     });
 
     this.socket.on('session:paired', (data: { sessionId: string }) => {
@@ -408,8 +473,17 @@ export class BridgeClient extends EventEmitter {
         this._session.mobileConnected = true;
       }
       this.setState('paired');
-      logger.info('Mobile device paired successfully');
+      logEvent('info', 'session.paired', { sessionId: data?.sessionId ?? this._session?.sessionId });
       this.emit('session:paired', data);
+    });
+
+    this.socket.on('session:mobile-reconnected', (data: { sessionId?: string }) => {
+      if (this._session) {
+        this._session.mobileConnected = true;
+      }
+      this.setState('paired');
+      logEvent('info', 'session.mobile_reconnected', { sessionId: data?.sessionId ?? this._session?.sessionId });
+      this.emit('session:mobile-reconnected', data);
     });
 
     this.socket.on('session:mobile-disconnected', () => {
@@ -417,7 +491,7 @@ export class BridgeClient extends EventEmitter {
         this._session.mobileConnected = false;
       }
       this.setState('connected');
-      logger.warn('Mobile device disconnected');
+      logEvent('warn', 'session.mobile_disconnected', { sessionId: this._session?.sessionId });
       this.emit('session:mobile-disconnected');
     });
 
@@ -434,7 +508,15 @@ export class BridgeClient extends EventEmitter {
 
     this.socket.on('command:custom', (envelope: MessageEnvelope) => {
       logger.info(`Custom command received: ${JSON.stringify(envelope.payload)}`);
-      this.emit('command:custom', envelope.payload);
+      this.emit('command:custom', {
+        ...(envelope.payload as Record<string, unknown>),
+        idempotencyKey: (envelope.payload as Record<string, unknown>)?.idempotencyKey || envelope.idempotencyKey || envelope.id,
+      });
+    });
+
+    this.socket.on('command:cancel', (envelope: MessageEnvelope) => {
+      logger.info(`Cancel command received: ${JSON.stringify(envelope.payload)}`);
+      this.emit('command:cancel', envelope.payload);
     });
 
     this.socket.on('command:rollback', (envelope: MessageEnvelope) => {
@@ -453,7 +535,6 @@ export class BridgeClient extends EventEmitter {
       this.emit('chat:mobile-message', envelope.payload);
     });
 
-    // Mode change from mobile via backend
     this.socket.on('chat:mode-change', (envelope: MessageEnvelope) => {
       const mode = (envelope.payload as { mode?: string })?.mode;
       if (mode) {
@@ -462,7 +543,6 @@ export class BridgeClient extends EventEmitter {
       }
     });
 
-    // Model selection from mobile via backend
     this.socket.on('chat:select-model', (envelope: MessageEnvelope) => {
       const modelId = (envelope.payload as { modelId?: string })?.modelId;
       if (modelId) {
@@ -471,56 +551,60 @@ export class BridgeClient extends EventEmitter {
       }
     });
 
-    // Mobile requests the model list
     this.socket.on('chat:request-models', () => {
       logger.info('Mobile requested model list');
       this.emit('chat:request-models');
     });
 
-    // Mobile requests cancellation of current model generation
     this.socket.on('chat:cancel-current', () => {
       logger.info('Cancel-current request from mobile');
       this.emit('local:cancel-current', { source: 'mobile' });
     });
 
-    // Command approval response from mobile
     this.socket.on('chat:command-response', (envelope: MessageEnvelope) => {
-      const resp = envelope.payload as { approvalId: string; decision: string };
-      logger.info(`Command approval response from mobile: ${JSON.stringify(resp)}`);
-      // Buffer the response in case the listener isn't set up yet (quick approval race)
-      this._bufferApprovalResponse(resp);
-      this.emit('chat:command-response', resp);
+      const resp = envelope.payload as { approvalId?: string; decision?: string };
+      if (!resp?.approvalId) { return; }
+
+      if (this.isApprovalSettled(resp.approvalId)) {
+        logEvent('debug', 'approval.late_response_ignored', {
+          sessionId: this._session?.sessionId,
+          approvalId: resp.approvalId,
+        });
+        return;
+      }
+
+      const normalized = {
+        approvalId: resp.approvalId,
+        decision: resp.decision === 'allow' ? 'allow' : 'deny',
+      };
+      this._bufferApprovalResponse(normalized);
+      this.emit('chat:command-response', normalized);
     });
 
-    // ─── CLI Session Events from Mobile ──────────────────────────
-
-    // Mobile requests to start a CLI session
+    // CLI Session Events from Mobile
     this.socket.on('cli:start', (envelope: MessageEnvelope) => {
       const config = envelope.payload as { agent: string; args?: string[]; cwd?: string };
       logger.info(`CLI start request from mobile: ${config.agent}`);
       this.emit('cli:start', config);
     });
 
-    // Mobile sends input to CLI session
     this.socket.on('cli:input', (envelope: MessageEnvelope) => {
       const { sessionId, data } = envelope.payload as { sessionId: string; data: string };
       logger.debug(`CLI input from mobile: ${JSON.stringify(data)}`);
       this.emit('cli:input', { sessionId, data });
     });
 
-    // Mobile requests to stop a CLI session
     this.socket.on('cli:stop', (envelope: MessageEnvelope) => {
       const { sessionId } = envelope.payload as { sessionId: string };
       logger.info(`CLI stop request from mobile: ${sessionId}`);
       this.emit('cli:stop', { sessionId });
     });
 
-    // Approval settled notification from extension → mobile (for clearing UI)
-    // (no-op on receive side — this is only sent outbound, but listed for completeness)
-
-    // Error events
     this.socket.on('error', (envelope: MessageEnvelope) => {
-      logger.error(`Server error: ${JSON.stringify(envelope.payload)}`);
+      logEvent('error', 'bridge.server_error', {
+        sessionId: this._session?.sessionId,
+        payload: envelope.payload,
+      });
       this.emit('bridge:error', envelope.payload);
     });
   }

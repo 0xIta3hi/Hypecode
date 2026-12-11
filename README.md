@@ -1,463 +1,193 @@
+# Hypecode — AI Command Bridge
 
-# AI Command Bridge — Cloud-Connected PC Runtime + Mobile Continuation
+**Hypecode (AI Command Bridge)** lets you run AI coding agents and shell commands locally on your PC while controlling approvals, streaming output, inspecting file diffs, and recovering sessions from your mobile device over a hardened WebSocket relay.
 
-AI Command Bridge runs the AI agent on your **PC (inside the VS Code extension runtime)** while your phone acts as a **remote control + response interface**. The architecture separates local agent execution from cloud-connected communication infrastructure, enabling remote access, streamed responses, command approvals, and session continuity.
-
-The system combines a PC-side agent runtime, a backend relay service, and a mobile client, with containerized deployment and cloud infrastructure supporting the communication layer.
-
-You can:
-- run the same agent from mobile,
-- approve/deny commands remotely,
-- see streamed responses,
-- continue from where you left off after reconnecting mobile,
-- access the agent through a cloud-connected relay without moving execution off the host PC.
+Execution always stays on your PC. The backend coordinates authentication, pairing, state validation, and real-time relay; the mobile app acts as your remote approval controller and live terminal/timeline interface.
 
 ---
 
-## 1. Architecture Overview
+## Key Features
+
+- **Hardened Command Approval Gate** — Commands cannot execute without transitioning through an explicit `approved` state (`pending` → `approved` → `executing`). Denied, timed-out, cancelled, and unregistered decisions are rejected on both the relay and host runtime.
+- **Risk Assessment & Git Snapshots** — Classifies commands (`low`, `medium`, `high`), flags shell chaining/redirection, automatically creates pre-execution Git checkpoint commits for high-risk commands, and supports one-tap workspace rollback from mobile.
+- **Timeouts, Cancellation & Error Recovery** — Configurable approval expiration and execution watchdogs with `SIGTERM` → `SIGKILL` escalation, `AbortSignal`-linked cancellation for agent tool calls, and self-healing fix suggestions on command failures.
+- **Idempotent Duplicate Suppression** — Stable `idempotencyKey` tracking across mobile, relay, and host prevents double execution when requests retry or sockets reconnect mid-flight.
+- **Resumable Sessions & State Sync** — Transient disconnects preserve sessions through a grace period and automatically resume using timing-safe `reconnectToken`s, re-syncing pending commands and approvals via `session:sync` without requiring re-pairing.
+- **Structured Audit Logging** — JSON-structured lifecycle events (`command.*`, `approval.*`, `session.*`, `chat.*`) with correlation IDs (`sessionId`, `commandId`, `approvalId`, `idempotencyKey`, `durationMs`, `exitCode`).
+- **Standalone CLI (`hypecode`) & Mobile App** — Embedded bridge server, PTY agent runner (`claude`, `copilot`, `ollama-claude`), terminal UI (`--tui`), and React Native / Expo mobile companion.
+
+---
+
+## Architecture
 
 ```text
-                 MOBILE CLIENT
-              (React Native / Expo)
-                       |
-                       | HTTPS / WebSocket
-                       |
-                CLOUD INFRASTRUCTURE
-              +-----------------------+
-              | Backend Bridge Server |
-              |  Node.js / Socket.IO  |
-              |                       |
-              | Session Management     |
-              | Pairing / Auth        |
-              | Event Relay           |
-              +-----------------------+
-                       |
-                       | WebSocket Relay
-                       |
-              PC / VS CODE EXTENSION
-              +-----------------------+
-              |     Agent Runtime     |
-              |                       |
-              | AI Agent / Copilot    |
-              | Tools / File Editing  |
-              | Command Execution     |
-              | Approval Processing  |
-              +-----------------------+
+                   MOBILE CLIENT
+               (React Native / Expo)
+        Approvals · Live PTY · Timeline · Logs
+                         │
+                    HTTPS / WSS
+                         │
+               BACKEND BRIDGE SERVER
+               (Node.js / Socket.IO)
+        JWT + API Key Auth · Session Resumption
+        Approval State Guard · Idempotency Cache
+                         │
+                     WebSocket
+                         │
+                    PC RUNTIME
+         ┌───────────────┴───────────────┐
+         │  Hypecode CLI (npm-package/)  │
+         │  VS Code Extension (archived) │
+         └───────────────────────────────┘
+         Command Execution · Git Snapshots · PTY
 ```
 
-### **Infrastructure Responsibilities**
+---
 
-| Component            | Responsibility                                                            |
-| -------------------- | ------------------------------------------------------------------------- |
-| PC Runtime           | AI agent execution, tools, file modifications, terminal commands          |
-| Backend Bridge       | WebSocket communication, session coordination, pairing, event relay       |
-| Mobile Client        | Remote input, response streaming, command approvals, session continuation |
-| Cloud Infrastructure | Remote connectivity, backend hosting, service availability, deployment    |
-| Container Runtime    | Isolated and reproducible service deployment                              |
+## Repository Structure
 
-Agent execution remains on the PC. The backend handles communication and coordination rather than executing agent commands on the cloud server.
+| Directory | Purpose |
+|---|---|
+| [`backend/`](backend/) | Express + Socket.IO relay server with JWT/API-key auth, `SessionManager`, `AgentSessionStore`, and structured Winston logging |
+| [`npm-package/`](npm-package/) | Standalone `hypecode` / `hpc` CLI + embedded server + `node-pty` multi-agent runner + TUI |
+| [`mobile/`](mobile/) | Expo / React Native mobile app (Commands, Copilot CLI, Timeline, Logs, Settings) |
+| [`extension/`](extension/) | VS Code extension runtime *(archived — transitioning to pure-CLI orchestration)* |
+| [`test/`](test/) | End-to-end Socket.IO verification script ([`test/e2e-flow.mjs`](test/e2e-flow.mjs)) |
+| [`docs/`](docs/) | Architecture, message schemas, extending, and testing documentation |
 
-## **2. Cloud Infrastructure & Deployment**
+---
 
-The backend bridge is designed for cloud-hosted deployment, allowing the PC runtime and mobile client to communicate without depending exclusively on local-network connectivity.
+## Quick Start
 
-### **Infrastructure Stack**
+### Prerequisites
 
-- **Cloud Provider:** AWS
-    
-- **Compute:** AWS EC2
-    
-- **Containerization:** Docker
-    
-- **Container Orchestration:** Kubernetes / Amazon EKS
-    
-- **Infrastructure as Code:** Terraform
-    
-- **Networking:** HTTP, WebSockets, reverse proxy, CDN-compatible architecture
-    
-- **Access Control:** API-key authentication and controlled pairing
-    
-- **Monitoring:** Service health checks, structured logs, metrics, and alerting
-    
-- **CI/CD:** GitHub Actions-based build and deployment automation
-    
+- **Node.js** `>= 18` (tested on Node 20+ / 26)
+- **npm** `>= 9`
+- **Expo Go** on iOS/Android (or an emulator) for the mobile client
 
-### **Deployment Architecture**
+### Option 1: Standalone CLI (`hypecode`)
 
-```
-                   Mobile App
-                       |
-                 HTTPS / WSS
-                       |
-              Cloud Load Balancer
-                       |
-               Backend Bridge API
-                  /         \
-             WebSocket    REST API
-                Relay    Pairing/Auth
-                   |
-              VS Code Runtime
-                   |
-             Local Agent Execution
+Run the bridge server and CLI host directly without VS Code:
+
+```bash
+cd npm-package
+npm install
+npm run build
+
+# Start embedded bridge server + CLI client (prints Server URL, API Key, and 6-digit Pairing Code)
+node dist/cli.js start
 ```
 
-The backend relay can be deployed as a containerized service on AWS infrastructure. Containerized deployment enables consistent environments across development and cloud-hosted deployments, while infrastructure automation supports repeatable provisioning and deployment workflows.
+Other useful CLI modes:
 
-### **Containerization**
-
-The backend service can be packaged using Docker to provide:
-
-- reproducible application environments,
-    
-- dependency isolation,
-    
-- consistent local and cloud deployment,
-    
-- simplified service updates,
-    
-- container-based health checks.
-    
-
-### **Cloud Deployment Options**
-
-The backend service architecture supports deployment on:
-
-- **AWS EC2:** Containerized backend hosting.
-    
-- **Amazon EKS:** Kubernetes-based orchestration for container deployment, service management, scaling, and availability.
-    
-- **Docker-based environments:** Local development and deployment across infrastructure environments.
-    
-
-Infrastructure provisioning and service deployment workflows can be managed through Terraform and GitHub Actions.
-
-## **3. Install GitHub Copilot CLI**
-
-Copilot CLI is optional for this bridge runtime today, but install it now so your machine is ready for direct CLI workflows.
-
-### **Prerequisites**
-
-- GitHub account with Copilot access
-    
-- `gh` (GitHub CLI)
-    
-
-### **Install** `gh`
-
-Linux (Debian/Ubuntu):
-
-```
-sudo apt update
-sudo apt install gh
+```bash
+node dist/cli.js server            # Start only the relay server
+node dist/cli.js connect -s <url> -k <api-key>   # Connect to an existing server
+node dist/cli.js start --tui       # Launch interactive terminal dashboard
+node dist/cli.js info              # Show local LAN IP and environment info
 ```
 
-Authenticate:
-
-```
-gh auth login
-```
-
-### **Install Copilot CLI extension**
-
-```
-gh extension install github/gh-copilot
-```
-
-Verify:
-
-```
-gh copilot --help
-```
-
-Optional smoke test:
-
-```
-gh copilot suggest "how do I list files in bash"
-```
-
-## **4. Start Backend Bridge**
-
-### **Local Development**
+### Option 2: All-in-One Dev Launcher
 
 From the repository root:
 
+```bash
+./start.sh --install   # Installs deps and starts backend, mobile Expo, and VS Code
 ```
-cd ai-command-bridge/backend
+
+Flags: `--no-mobile`, `--no-ext`, `--tunnel`.
+
+### Option 3: Manual Setup (Backend + Mobile)
+
+1. **Start the Backend**:
+   ```bash
+   cd backend
+   npm install
+   npm run build
+   npm run dev
+   ```
+   Verify health at `http://localhost:3500/health`.
+
+2. **Start the Mobile App**:
+   ```bash
+   cd mobile
+   npm install
+   npx expo start
+   ```
+   In the mobile **Settings** tab:
+   - **Server URL**: `http://<PC-LAN-IP>:3500` *(use your machine's LAN IP on a physical phone, not `localhost`)*
+   - **API Key**: `dev-api-key` *(or your `API_KEY` from `backend/.env`)*
+   - Tap **Connect**, enter the **6-digit pairing code** displayed by the PC host, and tap **Pair**.
+
+---
+
+## Security & Reliability Model
+
+| Mechanism | Behavior |
+|---|---|
+| **Authentication** | Extension/CLI authenticates with `API_KEY`; mobile exchanges `API_KEY` at `POST /api/auth/mobile-token` for a signed JWT. |
+| **One-Time Pairing** | 6-digit pairing codes are invalidated immediately upon pairing. |
+| **Token-Based Resume** | Both sides receive secret `reconnectToken`s validated via `crypto.timingSafeEqual` during `reconnectGraceMs` (default 5 min). |
+| **Strict Approval State** | `executeCommand` refuses any command not in `approved` state; relay rejects `command:approve` / `chat:command-response` for unknown, expired, or settled IDs. |
+| **Duplicate Prevention** | Requests carry stable `idempotencyKey`s deduplicated by a bounded TTL cache on the relay and host runtime. |
+| **Execution Safeguards** | Shell metacharacters prevent `low`-risk classification; high-risk commands snapshot dirty Git working trees before execution. |
+
+### Key Environment Variables (`backend/`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `3500` | HTTP / WebSocket server port |
+| `HOST` | `0.0.0.0` | Bind interface |
+| `API_KEY` | `dev-api-key` | Shared secret for host auth and mobile token exchange |
+| `JWT_SECRET` | `dev-secret-change-in-production` | Signing secret for mobile JWTs |
+| `SESSION_EXPIRY` | `86400` | Session & JWT TTL in seconds |
+| `RECONNECT_GRACE_MS` | `300000` | Grace window to resume a disconnected session |
+| `APPROVAL_TIMEOUT_MS` | `120000` | Expiration window for pending command approvals |
+| `IDEMPOTENCY_TTL_MS` | `600000` | Deduplication cache TTL |
+| `LOG_LEVEL` | `info` | Winston log level (`debug`, `info`, `warn`, `error`) |
+
+---
+
+## Running Automated Tests
+
+All packages include automated build + test checks using Node's built-in test runner (`node --test`):
+
+```bash
+# Backend unit + Socket.IO reconnection & deduplication tests
+npm --prefix backend test
+
+# Extension CommandManager & BridgeClient unit tests
+npm --prefix extension test
+
+# CLI package server + client integration tests
+npm --prefix npm-package test
+
+# Mobile BridgeService reconnection & retry tests
+npm --prefix mobile test
+```
+
+To run the full end-to-end flow against a running backend on `localhost:3500`:
+
+```bash
+cd test
 npm install
-npm run build
-npm run dev
+npm run e2e
 ```
 
-The server should be available at:
+---
 
-```
-http://<PC-LAN-IP>:3500
-```
+## Cloud Deployment
 
-If needed, open firewall port `3500` for LAN devices.
+`backend/` is stateless across sessions (in-memory coordination with optional `.hypecode/session.json` workspace event persistence) and can be containerized behind any HTTPS/WSS reverse proxy or load balancer (AWS EC2, Amazon EKS, or Docker):
 
-### **Cloud Deployment**
+1. Build with `cd backend && npm run build`.
+2. Inject production `JWT_SECRET`, `API_KEY`, and `CORS_ORIGINS` at runtime.
+3. Expose `/health` for readiness/liveness probes and enable WebSocket upgrade support on your reverse proxy.
 
-The backend bridge is designed to run as a containerized service on cloud infrastructure.
+---
 
-A typical deployment workflow:
+## Troubleshooting
 
-1. Build the backend application.
-    
-2. Package the backend service into a Docker image.
-    
-3. Push the image to a container registry.
-    
-4. Provision infrastructure and deployment resources.
-    
-5. Deploy the service to EC2 or Kubernetes/EKS.
-    
-6. Configure HTTPS/WSS endpoints and networking.
-    
-7. Configure health checks, logging, and monitoring.
-    
-8. Roll out updates through CI/CD automation.
-    
-
-Environment-specific configuration should be injected at deployment time rather than hardcoded into the application.
-
-## **5. Run VS Code Extension on PC**
-
-1. Open folder `ai-command-bridge/extension` in VS Code.
-    
-2. Install dependencies:
-    
-
-```
-npm install
-npm run build
-```
-
-3. Press `F5` to launch Extension Development Host.
-    
-4. In the dev host, run command: **AI Bridge: Connect**.
-    
-5. Set `ai-bridge.serverUrl` to your backend URL and provide API key.
-    
-6. You will get a 6-digit pairing code.
-    
-
-At this point, the agent runtime is active on PC.
-
-The PC remains the execution environment for the AI agent, its tools, file operations, and terminal commands.
-
-## **6. Run Mobile App and Pair**
-
-From the repository root:
-
-```
-cd ai-command-bridge/mobile
-npm install
-npx expo start
-```
-
-On mobile:
-
-1. Open **Settings** tab.
-    
-2. Enter backend URL and API key.
-    
-3. Connect.
-    
-4. Enter the 6-digit pairing code from VS Code.
-    
-
-For local development:
-
-```
-http://<PC-LAN-IP>:3500
-```
-
-For cloud deployment, configure the mobile client and VS Code extension to use the deployed backend endpoint.
-
-## **7. CI/CD & Deployment Automation**
-
-The deployment architecture supports automated build, validation, and rollout workflows.
-
-### **CI/CD Pipeline**
-
-```
-       Developer Push
-             |
-             v
-       GitHub Repository
-             |
-             v
-       GitHub Actions
-             |
-       +-----+------+
-       |            |
-    Build/Test   Validation
-       |            |
-       +-----+------+
-             |
-             v
-        Docker Build
-             |
-             v
-      Container Registry
-             |
-             v
-     Cloud Deployment
-      EC2 / EKS
-             |
-             v
-     Health Checks & Logs
-```
-
-Deployment automation can handle:
-
-- dependency installation,
-    
-- build validation,
-    
-- application testing,
-    
-- Docker image builds,
-    
-- image versioning,
-    
-- deployment rollouts,
-    
-- post-deployment health checks.
-    
-
-Infrastructure configuration can be managed through Terraform to maintain reproducible infrastructure environments.
-
-## **8. Security & Operational Reliability**
-
-The architecture separates the agent runtime from remote connectivity infrastructure, limiting the responsibilities and trust boundaries of each component.
-
-Security and operational considerations include:
-
-- API-key-based authentication,
-    
-- six-digit device pairing,
-    
-- command approval and denial workflows,
-    
-- host-side execution control,
-    
-- separation of remote communication and local command execution,
-    
-- process isolation for execution environments,
-    
-- environment-based configuration and secret handling,
-    
-- containerized backend deployment,
-    
-- service health checks,
-    
-- structured logging,
-    
-- monitoring and alerting,
-    
-- controlled deployment workflows.
-    
-
-Remote communication does not directly execute commands on the cloud relay. Commands are processed through the PC-side runtime and approval mechanisms.
-
-## **9. What Runs Where**
-
-- **PC (source of truth):** AI loop, tools, file edits, command execution, approvals processing.
-    
-- **Backend bridge:** WebSocket relay between extension and mobile, pairing, session coordination.
-    
-- **Mobile app:** UI mirror + input device for messages, model/mode control, allow/deny.
-    
-- **Cloud infrastructure:** Backend service hosting, remote connectivity, deployment, and service monitoring.
-    
-
-## **10. Continue from Where You Left Off**
-
-When mobile re-pairs to the same active extension session, the extension replays recent chat history to mobile.
-
-That means mobile can recover:
-
-- previous user/assistant messages,
-    
-- tool action summaries attached to assistant messages,
-    
-- ongoing flow context from the same PC-side agent session.
-    
-
-Notes:
-
-- Session persistence is tied to the active extension session.
-    
-- If extension restarts and session is recreated, a new pairing is required.
-    
-
-## **11. "Just Like CLI" Behavior Status**
-
-Currently supported end-to-end:
-
-- message send/receive (mobile ↔ extension),
-    
-- streamed response chunks,
-    
-- command allow/deny flow,
-    
-- model selection,
-    
-- mode sync (`agent`, `ask`, `plan`),
-    
-- cancel current generation,
-    
-- session history replay on re-pair.
-    
-
-Roadmap for fuller CLI parity (next):
-
-- direct process adapter to mirror raw `gh copilot` terminal transcript/events,
-    
-- richer command execution timeline with exact stdout/stderr chunks,
-    
-- explicit run/session IDs exposed in mobile UI.
-    
-
-## **12. Quick Troubleshooting**
-
-### **Mobile cannot connect**
-
-- Verify backend is running.
-    
-- Use PC LAN IP (not `localhost`) on phone for local development.
-    
-- For cloud deployment, verify backend endpoint, DNS, HTTPS/WSS, and networking configuration.
-    
-- Verify the backend port is reachable.
-    
-
-### **Paired but no responses**
-
-- Ensure VS Code extension is connected and Copilot is signed in.
-    
-- Check VS Code output logs for extension errors.
-    
-- Check backend logs and service health.
-    
-
-### **Approval seems stuck**
-
-- App retries approval delivery automatically.
-    
-- If session changed, re-pair with the latest code.
-    
-
-### **Cloud deployment issues**
-
-- Verify container health and deployment status.
-    
-- Check backend application logs.
-    
-- Verify WebSocket connectivity through the reverse proxy/load balancer.
-    
-- Confirm API configuration and environment variables.
-    
-- Check service monitoring and alerting for backend errors.
+- **Mobile cannot connect on LAN**: Confirm your phone and PC are on the same Wi-Fi network, use `http://<PC-LAN-IP>:3500` (not `localhost`), and ensure port `3500` is open in your firewall.
+- **Invalid or expired pairing code**: Pairing codes are single-use. If the session expired past `RECONNECT_GRACE_MS`, reconnect the PC host to generate a fresh code.
+- **Inspecting audit logs**: Check the backend terminal for JSON-formatted `event` logs, or pass `HYPECODE_JSON_LOGS=1` when running the `hypecode` CLI.

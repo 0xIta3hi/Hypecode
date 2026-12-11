@@ -125,6 +125,15 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.showInformationMessage('📱 Mobile device paired successfully!');
   });
 
+  bridge.on('session:resumed', (session: SessionInfo) => {
+    statusBar.update(session.mobileConnected ? 'paired' : 'connected', session.pairingCode);
+    logger.info(`Session resumed: ${session.sessionId}`);
+  });
+
+  bridge.on('session:mobile-reconnected', () => {
+    vscode.window.showInformationMessage('📱 Mobile device reconnected');
+  });
+
   bridge.on('session:mobile-disconnected', () => {
     vscode.window.showWarningMessage('📱 Mobile device disconnected');
   });
