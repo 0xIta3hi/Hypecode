@@ -1,15 +1,25 @@
 /**
- * AI Command Bridge — CLI Session Manager
+ * AI Command Bridge — Multi-Agent CLI Session Manager
+ *
+ * Manages multiple concurrent PTY agent sessions (claude, copilot, ollama-claude,
+ * codex, aider, or custom commands), tagging output, status, and errors with
+ * explicit agentId / agentType / agentName metadata.
  */
 
-import * as pty from 'node-pty';
+import { spawn as spawnChild, type ChildProcess } from 'child_process';
+import { createRequire } from 'module';
 import * as os from 'os';
-import * as path from 'path';
 import { EventEmitter } from 'events';
 import { logger } from '../shared/logger.js';
-import { FileWatcherManager } from './file-watcher.js';
-import { ErrorParser } from '../shared/error-parser.js';
-import type { CLISessionConfig, CLIOutputEvent, CLIStatusEvent, FileChangePayload } from '../shared/types.js';
+import type { CLISessionConfig } from '../shared/types.js';
+
+const require = createRequire(import.meta.url);
+
+interface PtyLike {
+  pid: number;
+  write(data: string): void;
+  kill(): void;
+}
 
 const CONTROL_KEYS: Record<string, string> = {
   'enter': '\r',
@@ -25,148 +35,225 @@ const CONTROL_KEYS: Record<string, string> = {
   'ctrl+d': '\x04',
   'ctrl+z': '\x1a',
   'ctrl+l': '\x0c',
+  'shift+tab': '\x1b[Z',
   'y': 'y',
   'n': 'n',
 };
 
+export interface CLISessionSummary {
+  agentId: string;
+  agentType: string;
+  name: string;
+  cwd: string;
+  running: boolean;
+  pid?: number;
+}
+
 class CLISession extends EventEmitter {
   readonly id: string;
+  readonly agentType: string;
+  readonly name: string;
+  readonly cwd: string;
   readonly config: CLISessionConfig;
-  
-  private ptyProcess: pty.IPty | null = null;
+
+  private ptyProcess: PtyLike | null = null;
+  private rawChild: ChildProcess | null = null;
   private isRunning = false;
-  private fileWatcher: FileWatcherManager | null = null;
   private outputBuffer = '';
+  private echoStdout: boolean;
 
   constructor(
     id: string,
     config: CLISessionConfig,
+    echoStdout = true,
   ) {
     super();
     this.id = id;
+    this.agentType = config.agent;
+    this.name = config.name || id;
+    this.cwd = config.cwd || process.cwd();
     this.config = config;
+    this.echoStdout = echoStdout;
+  }
+
+  get pid(): number | undefined {
+    return this.ptyProcess?.pid;
+  }
+
+  get running(): boolean {
+    return this.isRunning;
   }
 
   async start(): Promise<boolean> {
     try {
-      const cwd = this.config.cwd || process.cwd();
-      const agentType = this.config.agent;
+      const cwd = this.cwd;
+      const agentType = this.agentType;
       let cliCommand: string;
       let startupMsg: string;
 
       if (agentType === 'claude') {
         const args = this.config.args ?? [];
         cliCommand = args.length ? `claude ${args.join(' ')}` : 'claude';
-        startupMsg = `🤖 Claude Code CLI started\n📍 ${cwd}\n`;
+        startupMsg = `🤖 Claude Code (${this.name}) started\n📍 ${cwd}\n`;
       } else if (agentType === 'ollama-claude') {
         const extraArgs = this.config.args ?? [];
-        cliCommand = extraArgs.length 
-          ? `ollama launch claude ${extraArgs.join(' ')}` 
+        cliCommand = extraArgs.length
+          ? `ollama launch claude ${extraArgs.join(' ')}`
           : 'ollama launch claude';
-        startupMsg = `🦙 Ollama Claude started\n📍 ${cwd}\n`;
+        startupMsg = `🦙 Ollama Claude (${this.name}) started\n📍 ${cwd}\n`;
+      } else if (agentType === 'agy' || agentType === 'antigravity' || agentType === 'antigravity-cli') {
+        const args = this.config.args ?? [];
+        cliCommand = args.length ? `agy ${args.join(' ')}` : 'agy';
+        startupMsg = `🚀 Antigravity CLI (${this.name}) started\n📍 ${cwd}\n`;
       } else if (agentType === 'copilot') {
         const args = this.config.args ?? ['--allow-all-tools'];
         cliCommand = `copilot ${args.join(' ')}`;
-        startupMsg = `🚀 Copilot CLI started\n📍 ${cwd}\n`;
+        startupMsg = `🚀 Copilot CLI (${this.name}) started\n📍 ${cwd}\n`;
       } else {
         const args = this.config.args ?? [];
         cliCommand = args.length ? `${agentType} ${args.join(' ')}` : agentType;
-        startupMsg = `🤖 ${agentType} started\n📍 ${cwd}\n`;
+        startupMsg = `🤖 ${this.name} (${agentType}) started\n📍 ${cwd}\n`;
       }
 
-      logger.info(`Starting: ${cliCommand}`);
+      logger.info(`Starting [${this.name}]: ${cliCommand}`);
 
       const shell = os.platform() === 'win32' ? 'cmd.exe' : process.env.SHELL || '/bin/bash';
-      
-      this.ptyProcess = pty.spawn(shell, [], {
-        name: 'xterm-256color',
-        cols: process.stdout.columns || 120,
-        rows: process.stdout.rows || 30,
-        cwd,
-        env: { ...process.env } as { [key: string]: string },
-      });
 
-      // Start file watcher
-      this.fileWatcher = new FileWatcherManager(cwd);
-      this.fileWatcher.on('file:change', (payload: FileChangePayload) => {
-        this.emit('agent:file-change', payload);
-      });
-      this.fileWatcher.start();
-
-      this.ptyProcess.onData((data: string) => {
-        process.stdout.write(data);
+      const handleChunk = (data: string) => {
+        if (this.echoStdout) {
+          process.stdout.write(data);
+        }
         this.outputBuffer += data;
-        if (this.outputBuffer.length > 10000) this.outputBuffer = this.outputBuffer.slice(-5000);
+        if (this.outputBuffer.length > 10_000) {
+          this.outputBuffer = this.outputBuffer.slice(-5_000);
+        }
 
         this.emit('cli:output', {
           sessionId: this.id,
+          agentId: this.id,
+          agentType: this.agentType,
+          agentName: this.name,
           data,
           timestamp: new Date().toISOString(),
         });
 
-        // Simple error detection
         if (data.toLowerCase().includes('error') || data.toLowerCase().includes('fail')) {
           this.emit('agent:error', {
-            agent: this.config.agent,
+            agent: this.name,
+            agentId: this.id,
+            agentType: this.agentType,
             errorText: data,
           });
         }
+      };
 
-        // Simple command run detection (heuristical)
-        // Detect patterns like "$ command" or "> command" in output if possible
-        // This is hard to do perfectly with PTY data, but we can look for exit codes or common shell prompts
-      });
-
-      this.ptyProcess.onExit(({ exitCode }) => {
+      const handleExit = (exitCode: number) => {
         this.isRunning = false;
-        this.fileWatcher?.stop();
         this.emit('cli:status', {
           sessionId: this.id,
+          agentId: this.id,
+          agentType: this.agentType,
+          agentName: this.name,
           running: false,
           exitCode,
         });
-      });
+      };
+
+      let usingPty = false;
+      try {
+        const pty = require('node-pty');
+        const ptyProc = pty.spawn(shell, [], {
+          name: 'xterm-256color',
+          cols: process.stdout.columns || 120,
+          rows: process.stdout.rows || 30,
+          cwd,
+          env: { ...process.env } as { [key: string]: string },
+        });
+        ptyProc.onData(handleChunk);
+        ptyProc.onExit(({ exitCode }: { exitCode: number }) => handleExit(exitCode));
+        this.ptyProcess = ptyProc;
+        usingPty = true;
+      } catch (ptyErr) {
+        logger.warn(`node-pty unavailable (${ptyErr instanceof Error ? ptyErr.message : String(ptyErr)}); falling back to pipe spawn`);
+        const shellArgs = process.platform === 'win32' ? [] : [];
+        const child = spawnChild(shell, shellArgs, {
+          cwd,
+          env: { ...process.env } as { [key: string]: string },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        this.rawChild = child;
+        this.ptyProcess = {
+          pid: child.pid ?? 0,
+          write: (d: string) => { child.stdin?.write(d); },
+          kill: () => { child.kill('SIGTERM'); },
+        };
+        child.stdout?.on('data', (buf: Buffer) => handleChunk(buf.toString()));
+        child.stderr?.on('data', (buf: Buffer) => handleChunk(buf.toString()));
+        child.on('close', (code) => handleExit(code ?? 0));
+      }
 
       this.isRunning = true;
-      this.emit('cli:status', { sessionId: this.id, running: true });
+      this.emit('cli:status', {
+        sessionId: this.id,
+        agentId: this.id,
+        agentType: this.agentType,
+        agentName: this.name,
+        running: true,
+        pid: this.ptyProcess!.pid,
+      });
 
       this.emit('cli:output', {
         sessionId: this.id,
+        agentId: this.id,
+        agentType: this.agentType,
+        agentName: this.name,
         data: startupMsg,
         timestamp: new Date().toISOString(),
       });
 
       setTimeout(() => {
-        this.ptyProcess?.write(`${cliCommand}\r`);
+        const lineEnd = usingPty ? '\r' : '\n';
+        this.ptyProcess?.write(`${cliCommand}${lineEnd}`);
       }, 100);
 
       return true;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      logger.error(`Failed to start: ${msg}`);
-      this.emit('cli:status', { sessionId: this.id, running: false, error: msg });
+      logger.error(`Failed to start ${this.name}: ${msg}`);
+      this.emit('cli:status', {
+        sessionId: this.id,
+        agentId: this.id,
+        agentType: this.agentType,
+        agentName: this.name,
+        running: false,
+        error: msg,
+      });
       return false;
     }
   }
 
   sendInput(input: string): void {
-    if (!this.ptyProcess) return;
+    if (!this.ptyProcess) { return; }
 
     const lower = input.toLowerCase();
     const mapped = CONTROL_KEYS[lower];
-    
-    // Log input as a command run if it looks like one
+
     if (input.trim().length > 0 && !mapped) {
-        this.emit('agent:command-run', {
-            command: input,
-            timestamp: new Date().toISOString(),
-        });
+      this.emit('agent:command-run', {
+        command: input,
+        exit_code: 0,
+        output: '',
+        agentId: this.id,
+        agentName: this.name,
+        agentType: this.agentType,
+        timestamp: new Date().toISOString(),
+      });
     }
 
     if (mapped) {
       this.ptyProcess.write(mapped);
     } else {
-      this.ptyProcess.write(input + '\r');
+      this.ptyProcess.write(input + (this.rawChild ? '\n' : '\r'));
     }
   }
 
@@ -176,18 +263,21 @@ class CLISession extends EventEmitter {
 
   stop(): void {
     if (this.ptyProcess) {
-      this.ptyProcess.write('\x03');
+      try {
+        this.ptyProcess.write('\x03');
+      } catch {
+        // ignore
+      }
+      const ptyRef = this.ptyProcess;
+      const rawRef = this.rawChild;
       setTimeout(() => {
-        this.ptyProcess?.kill();
-        this.ptyProcess = null;
-      }, 300);
+        try { ptyRef.kill(); } catch { /* ignore */ }
+        try { rawRef?.kill('SIGKILL'); } catch { /* ignore */ }
+      }, 300).unref?.();
+      this.ptyProcess = null;
+      this.rawChild = null;
     }
-    this.fileWatcher?.stop();
     this.isRunning = false;
-  }
-
-  get running(): boolean {
-    return this.isRunning;
   }
 
   dispose(): void {
@@ -198,20 +288,30 @@ class CLISession extends EventEmitter {
 export class CLISessionManager extends EventEmitter {
   private sessions = new Map<string, CLISession>();
   private sessionCounter = 0;
+  private echoStdout: boolean;
+
+  constructor(options: { echoStdout?: boolean } = {}) {
+    super();
+    this.echoStdout = options.echoStdout ?? true;
+  }
+
+  setEchoStdout(enabled: boolean): void {
+    this.echoStdout = enabled;
+  }
 
   async startSession(config: CLISessionConfig): Promise<string> {
-    const sessionId = `cli-${++this.sessionCounter}-${Date.now()}`;
-
-    const session = new CLISession(sessionId, config);
+    const seq = ++this.sessionCounter;
+    const safeType = (config.agent || 'agent').replace(/[^a-zA-Z0-9_-]/g, '-');
+    const sessionId = config.agentId || `${safeType}-${seq}`;
+    const session = new CLISession(sessionId, config, this.echoStdout);
 
     session.on('cli:output', (event) => this.emit('cli:output', event));
     session.on('cli:status', (event) => {
-        this.emit('cli:status', event);
-        if (!event.running) {
-            this.sessions.delete(sessionId);
-        }
+      this.emit('cli:status', event);
+      if (!event.running) {
+        this.sessions.delete(sessionId);
+      }
     });
-    session.on('agent:file-change', (payload) => this.emit('agent:file-change', payload));
     session.on('agent:command-run', (payload) => this.emit('agent:command-run', payload));
     session.on('agent:error', (payload) => this.emit('agent:error', payload));
 
@@ -239,12 +339,30 @@ export class CLISessionManager extends EventEmitter {
     session?.sendRawInput(input);
   }
 
+  getSessions(): CLISessionSummary[] {
+    return Array.from(this.sessions.values()).map((s) => ({
+      agentId: s.id,
+      agentType: s.agentType,
+      name: s.name,
+      cwd: s.cwd,
+      running: s.running,
+      pid: s.pid,
+    }));
+  }
+
   stopSession(sessionId: string): void {
     const session = this.sessions.get(sessionId);
     if (session) {
       session.stop();
       this.sessions.delete(sessionId);
     }
+  }
+
+  stopAll(): void {
+    for (const session of this.sessions.values()) {
+      session.stop();
+    }
+    this.sessions.clear();
   }
 
   dispose(): void {

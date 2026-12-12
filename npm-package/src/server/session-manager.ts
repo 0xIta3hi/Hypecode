@@ -7,6 +7,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type {
   CommandRecord,
   CommandStatus,
+  OrchestrationState,
   PendingApprovalRecord,
   Session,
 } from '../shared/types.js';
@@ -72,6 +73,7 @@ export class SessionManager {
   private socketIndex = new Map<string, string>();
   private sessionCommands = new Map<string, Map<string, CommandRecord>>();
   private sessionApprovals = new Map<string, Map<string, PendingApprovalRecord>>();
+  private sessionOrchestration = new Map<string, OrchestrationState>();
   private idempotencyCache = new Map<string, IdempotencyEntry>();
   private cleanupInterval: ReturnType<typeof setInterval>;
 
@@ -299,6 +301,7 @@ export class SessionManager {
       this.sessions.delete(sessionId);
       this.sessionCommands.delete(sessionId);
       this.sessionApprovals.delete(sessionId);
+      this.sessionOrchestration.delete(sessionId);
 
       logEvent('info', reason === 'expired' ? 'session.expired' : 'session.destroyed', {
         sessionId,
@@ -622,6 +625,15 @@ export class SessionManager {
     return code;
   }
 
+  setOrchestrationState(sessionId: string, state: OrchestrationState): void {
+    if (!this.sessions.has(sessionId)) { return; }
+    this.sessionOrchestration.set(sessionId, state);
+  }
+
+  getOrchestrationState(sessionId: string): OrchestrationState | null {
+    return this.sessionOrchestration.get(sessionId) ?? null;
+  }
+
   dispose(): void {
     clearInterval(this.cleanupInterval);
     this.sessions.clear();
@@ -629,6 +641,7 @@ export class SessionManager {
     this.socketIndex.clear();
     this.sessionCommands.clear();
     this.sessionApprovals.clear();
+    this.sessionOrchestration.clear();
     this.idempotencyCache.clear();
   }
 }

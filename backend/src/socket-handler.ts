@@ -27,6 +27,7 @@ function buildSyncPayload(session: Session, sessionManager: SessionManager) {
     mobileConnected: !!session.mobileSocketId,
     pendingCommands: sessionManager.getPendingCommands(session.id),
     pendingApprovals: sessionManager.getPendingApprovals(session.id),
+    orchestrationState: sessionManager.getOrchestrationState(session.id),
     timestamp: new Date().toISOString(),
   };
 }
@@ -205,8 +206,9 @@ function handleExtensionConnection(
     if (!sess) { return; }
     try {
       const payload: FileChangePayload = envelope.payload || envelope;
-      await agentStore.addFileChangeEvent(sess.id, 'unknown', payload, payload.projectRoot);
-      logger.debug(`Captured file change event for session ${sess.id}`);
+      const agentName = payload.agentName || payload.agentId || 'unknown';
+      await agentStore.addFileChangeEvent(sess.id, agentName, payload, payload.projectRoot);
+      logger.debug(`Captured file change event for session ${sess.id} (${agentName})`);
     } catch (err) {
       logger.error(`Failed to capture file change: ${(err as Error).message}`);
     }
@@ -228,8 +230,9 @@ function handleExtensionConnection(
     if (!sess) { return; }
     try {
       const payload: any = envelope.payload || envelope;
-      await agentStore.addCommandEvent(sess.id, 'unknown', payload);
-      logger.debug(`Captured command run event for session ${sess.id}`);
+      const agentName = payload.agentName || payload.agentId || 'unknown';
+      await agentStore.addCommandEvent(sess.id, agentName, payload);
+      logger.debug(`Captured command run event for session ${sess.id} (${agentName})`);
     } catch (err) {
       logger.error(`Failed to capture command run: ${(err as Error).message}`);
     }
@@ -468,9 +471,27 @@ function handleExtensionConnection(
   relayToMobile('chat:mode-change');
   relayToMobile('chat:cancel-current');
 
-  // CLI session events: extension → mobile
+  // CLI session events: extension/CLI → mobile
   relayToMobile('cli:output');
   relayToMobile('cli:status');
+
+  // Orchestration events: CLI → mobile
+  socket.on('orchestration:state', (envelope: MessageEnvelope<any>) => {
+    const sess = getActiveSession();
+    if (!sess) { return; }
+    const statePayload = envelope?.payload;
+    if (statePayload) {
+      sessionManager.setOrchestrationState(sess.id, statePayload);
+    }
+    if (sess.mobileSocketId) {
+      envelope.id = envelope.id || uuidv4();
+      envelope.sessionId = sess.id;
+      socket.to(`session:${sess.id}`).emit('orchestration:state', envelope);
+    }
+  });
+
+  relayToMobile('orchestration:activity');
+  relayToMobile('orchestration:agent-update');
 }
 
 // ─── Mobile Connection Handler ──────────────────────────────────
@@ -830,6 +851,12 @@ function handleMobileConnection(
   relayToExtension('cli:start');
   relayToExtension('cli:input');
   relayToExtension('cli:stop');
+
+  // Multi-agent orchestration controls: mobile → CLI
+  relayToExtension('orchestration:request-state');
+  relayToExtension('agent:start');
+  relayToExtension('agent:stop');
+  relayToExtension('agent:focus');
 
   // ─── Command approval response: validated + deduplicated ack-based relay ─
 

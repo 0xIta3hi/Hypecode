@@ -32,7 +32,7 @@ const dotColor = (state) => {
 };
 
 export default function CommandsScreen() {
-  const [commands, setCommands] = useState([]);
+  const [commands, setCommands] = useState(() => bridgeService.getCommands().reverse());
   const [connectionState, setConnectionState] = useState(bridgeService.state);
   const [customCommand, setCustomCommand] = useState('');
 
@@ -47,11 +47,22 @@ export default function CommandsScreen() {
           return prev;
         }
         return [
-          { ...payload, status: 'pending', receivedAt: new Date().toISOString() },
+          { ...payload, status: 'pending', output: '', receivedAt: new Date().toISOString() },
           ...prev,
         ];
       });
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+    });
+
+    const unsubOutput = bridgeService.on('command:output', (payload) => {
+      if (!payload?.commandId || !payload?.data) return;
+      setCommands((prev) =>
+        prev.map((cmd) =>
+          cmd.commandId === payload.commandId
+            ? { ...cmd, output: ((cmd.output || '') + payload.data).slice(-8000) }
+            : cmd
+        )
+      );
     });
 
     const unsubStatus = bridgeService.on('command:status', (payload) => {
@@ -87,7 +98,7 @@ export default function CommandsScreen() {
         const existingIds = new Set(prev.map((c) => c.commandId));
         const incoming = sync.pendingCommands
           .filter((c) => !existingIds.has(c.commandId))
-          .map((c) => ({ ...c, receivedAt: c.createdAt || new Date().toISOString() }));
+          .map((c) => ({ ...c, output: '', receivedAt: c.createdAt || new Date().toISOString() }));
         return [...incoming, ...prev];
       });
     });
@@ -95,6 +106,7 @@ export default function CommandsScreen() {
     return () => {
       unsubState();
       unsubPending();
+      unsubOutput();
       unsubStatus();
       unsubComplete();
       unsubSync();
@@ -139,7 +151,7 @@ export default function CommandsScreen() {
   const handleSendCustom = useCallback(() => {
     if (!customCommand.trim()) return;
     if (!isPaired) {
-      Alert.alert('Not Connected', 'Go to Settings tab to connect and pair with VS Code first.');
+      Alert.alert('Not Connected', 'Go to Settings tab to connect and pair with your PC first.');
       return;
     }
     bridgeService.sendCustomCommand(customCommand.trim());
@@ -160,7 +172,7 @@ export default function CommandsScreen() {
               {item.riskLevel?.toUpperCase()}
             </Text>
           </View>
-          <Text style={s.sourceText} numberOfLines={1}>{item.source}</Text>
+          <Text style={s.sourceText} numberOfLines={1}>{item.agentName || item.source}</Text>
           <Text style={s.statusChip}>
             {STATUS_LABELS[item.status] || item.status}
           </Text>
@@ -171,6 +183,25 @@ export default function CommandsScreen() {
           <Text style={s.cmdText} selectable>$ {item.command}</Text>
           {item.description ? <Text style={s.descText}>{item.description}</Text> : null}
           {item.workingDirectory ? <Text style={s.cwdText}>{item.workingDirectory}</Text> : null}
+          {item.output ? (
+            <View style={{
+              marginTop: 8,
+              backgroundColor: COLORS.codeBg,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: COLORS.codeBorder,
+              padding: 8,
+            }}>
+              <Text style={{
+                color: COLORS.stdout,
+                fontFamily: 'monospace',
+                fontSize: 11,
+                lineHeight: 16,
+              }} selectable numberOfLines={12}>
+                {item.output.trimEnd()}
+              </Text>
+            </View>
+          ) : null}
         </View>
 
         {/* Approve / Deny */}
@@ -233,8 +264,8 @@ export default function CommandsScreen() {
             </Text>
             <Text style={s.emptySub}>
               {isPaired
-                ? 'Commands from VS Code will appear here for approval'
-                : 'Go to Settings to connect and pair with your VS Code session'}
+                ? 'Commands from your PC CLI will appear here for approval'
+                : 'Go to Settings to connect and pair with your PC session'}
             </Text>
           </View>
         }

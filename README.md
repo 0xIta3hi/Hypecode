@@ -14,7 +14,7 @@ Execution always stays on your PC. The backend coordinates authentication, pairi
 - **Idempotent Duplicate Suppression** — Stable `idempotencyKey` tracking across mobile, relay, and host prevents double execution when requests retry or sockets reconnect mid-flight.
 - **Resumable Sessions & State Sync** — Transient disconnects preserve sessions through a grace period and automatically resume using timing-safe `reconnectToken`s, re-syncing pending commands and approvals via `session:sync` without requiring re-pairing.
 - **Structured Audit Logging** — JSON-structured lifecycle events (`command.*`, `approval.*`, `session.*`, `chat.*`) with correlation IDs (`sessionId`, `commandId`, `approvalId`, `idempotencyKey`, `durationMs`, `exitCode`).
-- **Standalone CLI (`hypecode`) & Mobile App** — Embedded bridge server, PTY agent runner (`claude`, `copilot`, `ollama-claude`), terminal UI (`--tui`), and React Native / Expo mobile companion.
+- **Standalone CLI (`hypecode`) & Multi-Agent Orchestrator** — Embedded bridge server, concurrent PTY agent orchestration (`agy`, `claude`, `copilot`, `ollama-claude`, `codex`), laptop process & file-diff attribution, terminal UI (`--tui`), and React Native / Expo mobile companion with a live **Orchestrator** screen.
 
 ---
 
@@ -50,8 +50,8 @@ Execution always stays on your PC. The backend coordinates authentication, pairi
 |---|---|
 | [`backend/`](backend/) | Express + Socket.IO relay server with JWT/API-key auth, `SessionManager`, `AgentSessionStore`, and structured Winston logging |
 | [`npm-package/`](npm-package/) | Standalone `hypecode` / `hpc` CLI + embedded server + `node-pty` multi-agent runner + TUI |
-| [`mobile/`](mobile/) | Expo / React Native mobile app (Commands, Copilot CLI, Timeline, Logs, Settings) |
-| [`extension/`](extension/) | VS Code extension runtime *(archived — transitioning to pure-CLI orchestration)* |
+| [`mobile/`](mobile/) | Expo / React Native mobile app (Orchestrator, Agent CLI, Commands, Timeline, Logs, Settings) |
+| [`extension/`](extension/) | VS Code extension runtime *(archived — see [`extension/ARCHIVED.md`](extension/ARCHIVED.md))* |
 | [`test/`](test/) | End-to-end Socket.IO verification script ([`test/e2e-flow.mjs`](test/e2e-flow.mjs)) |
 | [`docs/`](docs/) | Architecture, message schemas, extending, and testing documentation |
 
@@ -81,10 +81,12 @@ node dist/cli.js start
 Other useful CLI modes:
 
 ```bash
-node dist/cli.js server            # Start only the relay server
-node dist/cli.js connect -s <url> -k <api-key>   # Connect to an existing server
-node dist/cli.js start --tui       # Launch interactive terminal dashboard
-node dist/cli.js info              # Show local LAN IP and environment info
+node dist/cli.js start -a agy                      # Start with Antigravity CLI (agy) as default agent
+node dist/cli.js start --tui                       # Launch interactive multi-agent TUI dashboard
+node dist/cli.js connect -s <url> -k <key> -a copilot  # Connect CLI host to an existing server
+node dist/cli.js run -s <url> -k <key> npm test    # Submit a single command for mobile approval
+node dist/cli.js server                            # Start only the relay server
+node dist/cli.js info                              # Show local LAN IP and environment info
 ```
 
 ### Option 2: All-in-One Dev Launcher
@@ -92,10 +94,10 @@ node dist/cli.js info              # Show local LAN IP and environment info
 From the repository root:
 
 ```bash
-./start.sh --install   # Installs deps and starts backend, mobile Expo, and VS Code
+./start.sh --install   # Installs deps and starts backend, pure-CLI host, and mobile Expo
 ```
 
-Flags: `--no-mobile`, `--no-ext`, `--tunnel`.
+Flags: `--no-mobile`, `--no-cli`, `--legacy-ext`, `--tunnel`.
 
 ### Option 3: Manual Setup (Backend + Mobile)
 

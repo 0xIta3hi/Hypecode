@@ -93,3 +93,79 @@ test('BridgeService preserves sessionId and reconnectToken across transient disc
   assert.equal(svc.reconnectToken, null);
   assert.equal(svc.state, ConnectionState.DISCONNECTED);
 });
+
+test('BridgeService emits orchestration:state from session:sync and sends agent control events', () => {
+  const svc = new BridgeService();
+  let fakeSocket;
+  svc.ioFactory = (_url, opts) => {
+    fakeSocket = new FakeSocket(opts.auth);
+    return fakeSocket;
+  };
+  // Track sendMessage emissions on fakeSocket
+  const origEmit = FakeSocket.prototype.emit;
+  FakeSocket.prototype.emit = function (event, ...args) {
+    if (event.startsWith('agent:') || event.startsWith('orchestration:')) {
+      this.emitted.push({ event, args });
+      return true;
+    }
+    return origEmit.call(this, event, ...args);
+  };
+
+  svc.connect('http://localhost:3500', 'jwt-1');
+  fakeSocket.triggerServer('connect');
+  fakeSocket.triggerServer('session:paired', { sessionId: 'sess-orch', reconnectToken: 'tok-orch' });
+
+  let syncedOrch = null;
+  svc.on('orchestration:state', (state) => { syncedOrch = state; });
+
+  fakeSocket.triggerServer('session:sync', {
+    sessionId: 'sess-orch',
+    pendingCommands: [],
+    orchestrationState: { activeAgentId: 'claude-1', agents: [{ agentId: 'claude-1' }] },
+  });
+  assert.equal(syncedOrch?.activeAgentId, 'claude-1');
+
+  svc.startAgent('claude', '/tmp/work');
+  svc.focusAgent('claude-1');
+  svc.stopAgent('claude-1');
+
+  assert.ok(fakeSocket.emitted.some((e) => e.event === 'agent:start' && e.args[0].payload.agent === 'claude'));
+  assert.ok(fakeSocket.emitted.some((e) => e.event === 'agent:focus' && e.args[0].payload.agentId === 'claude-1'));
+  assert.ok(fakeSocket.emitted.some((e) => e.event === 'agent:stop' && e.args[0].payload.agentId === 'claude-1'));
+
+  FakeSocket.prototype.emit = origEmit;
+  svc.disconnect();
+});
+
+test('BridgeService buffers command outputs and logs across screens', () => {
+  const svc = new BridgeService();
+  let fakeSocket;
+  svc.ioFactory = (_url, opts) => {
+    fakeSocket = new FakeSocket(opts.auth);
+    return fakeSocket;
+  };
+
+  svc.connect('http://localhost:3500', 'jwt-1');
+  fakeSocket.triggerServer('connect');
+  fakeSocket.triggerServer('command:pending', {
+    payload: { commandId: 'cmd-out-1', command: 'echo hello', source: 'cli', riskLevel: 'low' },
+  });
+  fakeSocket.triggerServer('command:output', {
+    payload: { commandId: 'cmd-out-1', stream: 'stdout', data: 'hello\n', sequence: 1 },
+  });
+  fakeSocket.triggerServer('command:complete', {
+    payload: { commandId: 'cmd-out-1', exitCode: 0, duration: 5 },
+  });
+
+  const cmds = svc.getCommands();
+  assert.equal(cmds.length, 1);
+  assert.equal(cmds[0].output, 'hello\n');
+  assert.equal(cmds[0].status, 'completed');
+
+  const logs = svc.getLogs();
+  assert.equal(logs.length, 2);
+  assert.equal(logs[0].data, 'hello\n');
+  assert.equal(logs[1].type, 'complete');
+
+  svc.disconnect();
+});

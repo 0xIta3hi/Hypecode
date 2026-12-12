@@ -27,6 +27,7 @@ function buildSyncPayload(session: Session, sessionManager: SessionManager) {
     mobileConnected: !!session.mobileSocketId,
     pendingCommands: sessionManager.getPendingCommands(session.id),
     pendingApprovals: sessionManager.getPendingApprovals(session.id),
+    orchestrationState: sessionManager.getOrchestrationState(session.id),
     timestamp: new Date().toISOString(),
   };
 }
@@ -203,7 +204,8 @@ function handleExtensionConnection(
     if (!sess) { return; }
     try {
       const payload: FileChangePayload = envelope.payload || envelope;
-      await agentStore.addFileChangeEvent(sess.id, 'unknown', payload, payload.projectRoot);
+      const agentName = payload.agentName || payload.agentId || 'unknown';
+      await agentStore.addFileChangeEvent(sess.id, agentName, payload, payload.projectRoot);
     } catch (err) {
       logger.error(`Failed to capture file change: ${(err as Error).message}`);
     }
@@ -225,7 +227,8 @@ function handleExtensionConnection(
     if (!sess) { return; }
     try {
       const payload: any = envelope.payload || envelope;
-      await agentStore.addCommandEvent(sess.id, 'unknown', payload);
+      const agentName = payload.agentName || payload.agentId || 'unknown';
+      await agentStore.addCommandEvent(sess.id, agentName, payload);
     } catch (err) {
       logger.error(`Failed to capture command run: ${(err as Error).message}`);
     }
@@ -444,7 +447,21 @@ function handleExtensionConnection(
     'chat:models', 'chat:tool-action',
     'chat:mode-change', 'chat:cancel-current',
     'cli:output', 'cli:status',
+    'orchestration:activity', 'orchestration:agent-update',
   ].forEach(relayToMobile);
+
+  socket.on('orchestration:state', (envelope: MessageEnvelope<any>) => {
+    const sess = getActiveSession();
+    if (!sess) { return; }
+    if (envelope?.payload) {
+      sessionManager.setOrchestrationState(sess.id, envelope.payload);
+    }
+    if (sess.mobileSocketId) {
+      envelope.id = envelope.id || uuidv4();
+      envelope.sessionId = sess.id;
+      socket.to(`session:${sess.id}`).emit('orchestration:state', envelope);
+    }
+  });
 }
 
 // ─── Mobile Connection Handler ──────────────────────────────────
@@ -741,6 +758,7 @@ function handleMobileConnection(
     'chat:select-model', 'chat:request-models',
     'chat:mode-change', 'chat:cancel-current',
     'cli:start', 'cli:input', 'cli:stop',
+    'orchestration:request-state', 'agent:start', 'agent:stop', 'agent:focus',
   ].forEach(relayToExtension);
 
   socket.on('timeline:request', () => {

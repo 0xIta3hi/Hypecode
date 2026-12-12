@@ -1,12 +1,26 @@
 #!/usr/bin/env node
 
 import blessed from 'blessed';
-import { createBridgeServer } from './server/server.js';
+import { networkInterfaces } from 'os';
+import { createBridgeServer, type BridgeServer } from './server/server.js';
 import { BridgeClient } from './client/bridge-client.js';
 import { CLISessionManager } from './client/cli-session.js';
-import { networkInterfaces } from 'os';
+import { CommandManager } from './client/command-manager.js';
+import { AgentOrchestrator } from './client/agent-orchestrator.js';
+import type { OrchestrationActivity, OrchestrationState, PendingCommand } from './shared/types.js';
 
-class HypecodeTUI {
+export interface TUIOptions {
+  mode?: 'start' | 'connect';
+  port?: number;
+  serverUrl?: string;
+  apiKey?: string;
+  cwd?: string;
+  agent?: string;
+  requireApproval?: boolean;
+  processScan?: boolean;
+}
+
+export class HypecodeTUI {
   private screen: any;
   private header: any;
   private logs: any;
@@ -15,11 +29,20 @@ class HypecodeTUI {
   private status: any;
   private footer: any;
 
-  private server: any = null;
+  private server: BridgeServer | null = null;
   private bridge: BridgeClient | null = null;
   private cliManager: CLISessionManager | null = null;
+  private commandManager: CommandManager | null = null;
+  private orchestrator: AgentOrchestrator | null = null;
+  private options: TUIOptions;
 
-  constructor() {
+  private pairingCode = '';
+  private connectionState = 'disconnected';
+  private serverUrl = '';
+  private apiKey = '';
+
+  constructor(options: TUIOptions = {}) {
+    this.options = options;
     this.screen = blessed.screen({
       smartCSR: true,
       title: 'hypecode',
@@ -35,17 +58,17 @@ class HypecodeTUI {
       tags: true,
       align: 'center',
       valign: 'middle',
-      content: '{bold}{cyan-fg}Hypecode{/cyan-fg}{/bold}  AI Command Bridge',
+      content: '{bold}{cyan-fg}Hypecode{/cyan-fg}{/bold}  Multi-Agent Command Bridge',
       border: { type: 'line' },
     });
 
     this.logs = blessed.log({
       top: 3,
       left: 0,
-      width: '68%',
+      width: '64%',
       height: '70%-3',
       tags: true,
-      label: ' Logs ',
+      label: ' Orchestration & Command Logs ',
       border: { type: 'line' },
       scrollbar: { ch: ' ' },
       mouse: true,
@@ -55,14 +78,14 @@ class HypecodeTUI {
 
     this.agents = blessed.list({
       top: 3,
-      left: '68%',
-      width: '32%',
-      height: '35%-3',
-      label: ' Agents ',
+      left: '64%',
+      width: '36%',
+      height: '36%-3',
+      label: ' Agents (Laptop + Managed) ',
       border: { type: 'line' },
       keys: true,
       mouse: true,
-      items: ['claude  idle', 'copilot  idle', 'ollama-claude  idle'],
+      items: ['(no agents active)'],
       style: {
         selected: {
           bg: 'blue',
@@ -71,21 +94,23 @@ class HypecodeTUI {
     });
 
     this.controls = blessed.box({
-      top: '35%',
-      left: '68%',
-      width: '32%',
-      height: '38%',
+      top: '36%',
+      left: '64%',
+      width: '36%',
+      height: '37%',
       label: ' Controls ',
       border: { type: 'line' },
       tags: true,
       content: [
         '{bold}Keys{/bold}',
-        's  start server',
-        'a  start claude',
+        's  start / connect',
+        'a  start agent',
+        'r  run command (approval)',
+        'y  approve pending',
+        'n  deny pending',
         'x  stop sessions',
         'c  clear logs',
-        'h  help',
-        'q  quit',
+        'h  help    q  quit',
       ].join('\n'),
     });
 
@@ -93,9 +118,9 @@ class HypecodeTUI {
       top: '73%',
       left: 0,
       width: '100%',
-      height: 4,
+      height: 5,
       tags: true,
-      label: ' Status ',
+      label: ' Session & Pairing Status ',
       border: { type: 'line' },
       content: 'Ready',
     });
@@ -109,7 +134,7 @@ class HypecodeTUI {
       align: 'center',
       valign: 'middle',
       border: { type: 'line' },
-      content: 'hypecode start --tui',
+      content: `cwd: ${options.cwd || process.cwd()}`,
     });
 
     this.screen.append(this.header);
@@ -131,16 +156,24 @@ class HypecodeTUI {
     });
     this.screen.key(['h'], () => this.help());
     this.screen.key(['s'], async () => {
-      await this.startServer();
+      await this.bootBridge();
     });
     this.screen.key(['a'], async () => {
-      await this.startAgent('claude');
+      await this.startAgent(this.options.agent || 'claude');
     });
+    this.screen.key(['r'], () => this.promptRunCommand());
+    this.screen.key(['y'], () => this.decideOldestPending('approve'));
+    this.screen.key(['n'], () => this.decideOldestPending('deny'));
     this.screen.key(['x'], () => this.stopSessions());
   }
 
-  private setStatus(text: string): void {
-    this.status.setContent(text);
+  private renderStatus(): void {
+    const pendingCount = this.commandManager?.getPendingCommands().length ?? 0;
+    const lines = [
+      `State: {bold}${this.connectionState}{/bold}  |  Pairing Code: {bold}{green-fg}${this.pairingCode || '------'}{/green-fg}{/bold}  |  Pending Approvals: {yellow-fg}${pendingCount}{/yellow-fg}`,
+      `Server: ${this.serverUrl || 'not started'}  |  API Key: ${this.apiKey || 'n/a'}`,
+    ];
+    this.status.setContent(lines.join('\n'));
     this.screen.render();
   }
 
@@ -162,65 +195,185 @@ class HypecodeTUI {
     return 'localhost';
   }
 
-  private async startServer(): Promise<void> {
-    if (this.server) {
-      this.log('server already running');
+  private async bootBridge(): Promise<void> {
+    if (this.bridge) {
+      this.log('bridge already initialized');
       return;
     }
 
-    try {
-      this.server = createBridgeServer({ port: 3500 });
-      await this.server.start();
-      const key = this.server.getApiKey();
-      const ip = this.getLocalIP();
-      this.setStatus(`Server: http://${ip}:3500  API Key: ${key}`);
-      this.log('server started on port 3500');
+    const mode = this.options.mode ?? 'start';
+    const cwd = this.options.cwd || process.cwd();
 
-      this.bridge = new BridgeClient();
-      this.cliManager = new CLISessionManager();
-      this.cliManager.on('cli:output', (event) => this.bridge?.sendCLIOutput(event));
-      this.cliManager.on('cli:status', (event) => this.bridge?.sendCLIStatus(event));
-      this.bridge.connect('http://localhost:3500', key);
-      this.log('bridge client connected');
-    } catch (err) {
-      this.log(`server failed: ${err instanceof Error ? err.message : String(err)}`);
-      this.setStatus('Server failed to start');
+    if (mode === 'start') {
+      const port = this.options.port ?? 3500;
+      try {
+        this.server = createBridgeServer({ port });
+        await this.server.start();
+        this.apiKey = this.server.getApiKey();
+        const ip = this.getLocalIP();
+        this.serverUrl = `http://${ip}:${this.server.getPort()}`;
+        this.log(`server listening on ${this.serverUrl}`);
+      } catch (err) {
+        this.log(`server failed: ${err instanceof Error ? err.message : String(err)}`);
+        this.renderStatus();
+        return;
+      }
+    } else {
+      this.serverUrl = this.options.serverUrl || 'http://localhost:3500';
+      this.apiKey = this.options.apiKey || '';
     }
+
+    this.bridge = new BridgeClient();
+    this.cliManager = new CLISessionManager({ echoStdout: false });
+    this.commandManager = new CommandManager(this.bridge, {
+      cwd,
+      requireApproval: this.options.requireApproval ?? true,
+    });
+    this.orchestrator = new AgentOrchestrator(this.bridge, this.cliManager, this.commandManager, {
+      cwd,
+      enableProcessScan: this.options.processScan ?? true,
+    });
+
+    this.bridge.on('state:changed', ({ to }: { to: string }) => {
+      this.connectionState = to;
+      this.renderStatus();
+    });
+
+    this.bridge.on('session:created', (sess: { sessionId: string; pairingCode: string }) => {
+      this.pairingCode = sess.pairingCode;
+      this.log(`{green-fg}Session created. Pairing code: ${sess.pairingCode}{/green-fg}`);
+      this.renderStatus();
+    });
+
+    this.bridge.on('session:resumed', (sess: { sessionId: string; pairingCode: string }) => {
+      this.pairingCode = sess.pairingCode;
+      this.log(`{cyan-fg}Session resumed: ${sess.sessionId}{/cyan-fg}`);
+      this.renderStatus();
+    });
+
+    this.bridge.on('session:paired', async () => {
+      this.log('{green-fg}Mobile paired!{/green-fg}');
+      this.renderStatus();
+      if (this.options.agent && this.cliManager?.getSessions().length === 0) {
+        await this.startAgent(this.options.agent);
+      }
+    });
+
+    this.bridge.on('cli:start', async (cfg: { agent: string; args?: string[]; cwd?: string }) => {
+      await this.orchestrator?.startAgent({ agent: cfg.agent, args: cfg.args, cwd: cfg.cwd || cwd });
+    });
+
+    this.bridge.on('cli:input', (data: { sessionId: string; data: string }) => {
+      this.cliManager?.sendInput(data.sessionId, data.data);
+    });
+
+    this.bridge.on('cli:stop', (data: { sessionId: string }) => {
+      this.orchestrator?.stopAgent(data.sessionId);
+    });
+
+    this.commandManager.on('commands:changed', () => this.renderStatus());
+    this.commandManager.on('command:custom-pending', (cmd: PendingCommand) => {
+      this.log(`{yellow-fg}[APPROVAL NEEDED] ${cmd.command} (y=allow / n=deny){/yellow-fg}`);
+    });
+    this.commandManager.on('command:output', (out: { stream: string; data: string }) => {
+      const trimmed = out.data.trimEnd();
+      if (trimmed) {
+        this.log(`[${out.stream}] ${trimmed}`);
+      }
+    });
+
+    this.orchestrator.on('orchestration:state', (state: OrchestrationState) => {
+      const items = state.agents.length
+        ? state.agents.map((a) => {
+          const mark = a.agentId === state.activeAgentId ? '*' : ' ';
+          const task = a.currentTask ? ` — ${a.currentTask.slice(0, 28)}` : '';
+          return `${mark}[${a.status}] ${a.name}${task}`;
+        })
+        : ['(no agents active)'];
+      this.agents.setItems(items);
+      this.screen.render();
+    });
+
+    this.orchestrator.on('orchestration:activity', (act: OrchestrationActivity) => {
+      this.log(`{cyan-fg}[${act.agentName}]{/cyan-fg} ${act.title}`);
+    });
+
+    const connectUrl = mode === 'start' ? `http://localhost:${this.server!.getPort()}` : this.serverUrl;
+    this.bridge.connect(connectUrl, this.apiKey);
+    this.renderStatus();
   }
 
   private async startAgent(agent: string): Promise<void> {
-    if (!this.cliManager) {
-      this.log('start server first');
+    if (!this.orchestrator) {
+      this.log('start/connect bridge first (press s)');
       return;
     }
 
-    const sessionId = await this.cliManager.startSession({
+    const agentId = await this.orchestrator.startAgent({
       agent,
-      cwd: process.cwd(),
+      cwd: this.options.cwd || process.cwd(),
     });
 
-    if (sessionId) {
-      this.log(`agent started: ${agent} (${sessionId})`);
+    if (agentId) {
+      this.log(`agent started: ${agent} (${agentId})`);
     } else {
       this.log(`failed to start agent: ${agent}`);
     }
   }
 
-  private stopSessions(): void {
-    if (!this.cliManager) {
+  private promptRunCommand(): void {
+    if (!this.commandManager) {
+      this.log('start/connect bridge first (press s)');
       return;
     }
-    this.cliManager.dispose();
-    this.cliManager = new CLISessionManager();
-    this.log('sessions stopped');
+
+    const prompt = blessed.prompt({
+      parent: this.screen,
+      border: 'line',
+      height: 'shrink',
+      width: '70%',
+      top: 'center',
+      left: 'center',
+      label: ' Submit Command for Mobile Approval ',
+      tags: true,
+    });
+
+    prompt.input('Enter shell command:', '', (_err: unknown, value: string) => {
+      prompt.destroy();
+      this.screen.render();
+      if (value && value.trim()) {
+        const pending = this.commandManager!.submitCommand(value.trim(), 'cli-tui');
+        this.log(`submitted [${pending.riskLevel}]: ${pending.command}`);
+      }
+    });
+  }
+
+  private decideOldestPending(decision: 'approve' | 'deny'): void {
+    if (!this.commandManager) { return; }
+    const pending = this.commandManager.getPendingCommands()[0];
+    if (!pending) {
+      this.log('no pending commands');
+      return;
+    }
+    if (decision === 'approve') {
+      this.commandManager.approveCommand(pending.commandId, 'pc-tui');
+    } else {
+      this.commandManager.denyCommand(pending.commandId, 'pc-tui', 'Denied from PC TUI');
+    }
+  }
+
+  private stopSessions(): void {
+    if (!this.cliManager) { return; }
+    this.cliManager.stopAll();
+    this.log('managed agent sessions stopped');
   }
 
   private help(): void {
     const modal = blessed.message({
       parent: this.screen,
       border: 'line',
-      width: '60%',
-      height: '60%',
+      width: '64%',
+      height: '64%',
       top: 'center',
       left: 'center',
       label: ' Help ',
@@ -228,11 +381,14 @@ class HypecodeTUI {
     });
 
     modal.display([
-      '{bold}Hypecode TUI{/bold}',
+      '{bold}Hypecode Multi-Agent TUI{/bold}',
       '',
-      's: start server',
-      'a: start claude agent',
-      'x: stop sessions',
+      's: start server / connect bridge',
+      'a: launch agent',
+      'r: submit shell command for mobile approval',
+      'y: approve oldest pending command',
+      'n: deny oldest pending command',
+      'x: stop managed agent sessions',
       'c: clear logs',
       'q: quit',
       '',
@@ -244,6 +400,8 @@ class HypecodeTUI {
 
   private async quit(): Promise<void> {
     try {
+      this.orchestrator?.dispose();
+      this.commandManager?.dispose();
       this.cliManager?.dispose();
       this.bridge?.disconnect();
       if (this.server) {
@@ -256,9 +414,10 @@ class HypecodeTUI {
   }
 
   public run(): void {
-    this.log('TUI started');
+    this.log('Hypecode Multi-Agent TUI ready');
     this.log('Press h for help');
+    if (this.options.mode) {
+      void this.bootBridge();
+    }
   }
 }
-
-export { HypecodeTUI };

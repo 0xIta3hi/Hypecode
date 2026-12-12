@@ -502,10 +502,19 @@ function isNoiseLine(line) {
   return false;
 }
 
+const AGENT_OPTIONS = [
+  { id: 'agy', label: 'Antigravity', args: [] },
+  { id: 'copilot', label: 'Copilot', args: ['--allow-all-tools'] },
+  { id: 'claude', label: 'Claude', args: [] },
+  { id: 'ollama-claude', label: 'Ollama', args: [] },
+  { id: 'codex', label: 'Codex', args: [] },
+];
+
 export default function ChatScreen() {
   // ─── State ───
   const [inputText, setInputText] = useState('');
   const [connectionState, setConnectionState] = useState(bridgeService.state);
+  const [selectedAgent, setSelectedAgent] = useState('agy');
   const [cliSessionId, setCliSessionId] = useState(null);
   const [cliRunning, setCliRunning] = useState(false);
   const [isLaunchingCli, setIsLaunchingCli] = useState(false);
@@ -639,12 +648,12 @@ export default function ChatScreen() {
       Alert.alert('Not Connected', 'Go to Settings to connect and pair first.');
       return;
     }
-    // Reset terminal buffer
+    const chosen = AGENT_OPTIONS.find((a) => a.id === selectedAgent) || AGENT_OPTIONS[0];
     terminalBufferRef.current.reset();
     setIsLaunchingCli(true);
-    setTerminalLines(['Starting GitHub Copilot CLI...']);
-    bridgeService.startCLI('copilot', ['--allow-all-tools'], '');
-  }, [isPaired]);
+    setTerminalLines([`Starting ${chosen.label} CLI...`]);
+    bridgeService.startCLI(chosen.id, chosen.args, '');
+  }, [isPaired, selectedAgent]);
 
   const handleStopCLI = useCallback(() => {
     if (cliSessionId) {
@@ -678,7 +687,7 @@ export default function ChatScreen() {
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top']}>
-      <HeaderBar title="Copilot CLI" />
+      <HeaderBar title="Agent CLI" />
 
       <KeyboardAvoidingView
         style={styles.container}
@@ -691,7 +700,7 @@ export default function ChatScreen() {
             isPaired && styles.statusDotPaired,
             connectionState === ConnectionState.CONNECTED && styles.statusDotConnected]} />
           <Text style={styles.statusText} numberOfLines={1}>
-            {isPaired ? 'Connected to VS Code' :
+            {isPaired ? 'Connected to PC' :
              connectionState === ConnectionState.CONNECTED ? 'Waiting for pairing…' :
              connectionState === ConnectionState.CONNECTING ? 'Connecting…' : 'Disconnected'}
           </Text>
@@ -751,12 +760,33 @@ export default function ChatScreen() {
               <View style={styles.launchIconWrap}>
                 <Ionicons name="terminal" size={32} color={TERM.accentGreen} />
               </View>
-              <Text style={styles.launchTitle}>GitHub Copilot CLI</Text>
+              <Text style={styles.launchTitle}>PC Agent CLI</Text>
               <Text style={styles.launchDesc}>
-                Launch an AI coding assistant that can edit files, run commands, and help with your codebase.
-                {'\n\n'}
-                Chat with Copilot using natural language. It can create files, run shell commands, and work autonomously on tasks.
+                Choose an AI coding agent to run on your laptop and stream live terminal output here.
               </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'center', marginBottom: 16 }}>
+                {AGENT_OPTIONS.map((opt) => {
+                  const active = selectedAgent === opt.id;
+                  return (
+                    <TouchableOpacity
+                      key={opt.id}
+                      onPress={() => setSelectedAgent(opt.id)}
+                      style={{
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        borderRadius: 16,
+                        borderWidth: 1,
+                        borderColor: active ? TERM.accentGreen : TERM.inputBorder,
+                        backgroundColor: active ? 'rgba(63,185,80,0.16)' : TERM.bg,
+                      }}
+                    >
+                      <Text style={{ color: active ? TERM.accentGreen : TERM.dimFg, fontSize: 12, fontWeight: '600' }}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
               <TouchableOpacity
                 style={[styles.launchBtn, !isPaired && { opacity: 0.4 }]}
                 onPress={handleLaunchCopilot}
@@ -764,7 +794,9 @@ export default function ChatScreen() {
                 activeOpacity={0.7}
               >
                 <Ionicons name="play" size={18} color="#fff" />
-                <Text style={styles.launchBtnText}>Launch Copilot CLI</Text>
+                <Text style={styles.launchBtnText}>
+                  Launch {AGENT_OPTIONS.find((a) => a.id === selectedAgent)?.label || 'Agent'} CLI
+                </Text>
               </TouchableOpacity>
               {!isPaired && (
                 <Text style={styles.launchHint}>Connect & pair in Settings first</Text>

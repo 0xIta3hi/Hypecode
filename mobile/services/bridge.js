@@ -31,6 +31,32 @@ class BridgeService {
   listeners = new Map();
   stateListeners = new Set();
   ioFactory = io;
+  logHistory = [];
+  commandHistory = new Map();
+  latestOrchestrationState = null;
+
+  _appendLogEntry(entry) {
+    this.logHistory.push(entry);
+    if (this.logHistory.length > 500) {
+      this.logHistory.splice(0, this.logHistory.length - 500);
+    }
+  }
+
+  getLogs() {
+    return [...this.logHistory];
+  }
+
+  clearLogs() {
+    this.logHistory = [];
+  }
+
+  getCommands() {
+    return Array.from(this.commandHistory.values());
+  }
+
+  getOrchestrationState() {
+    return this.latestOrchestrationState;
+  }
 
   /**
    * Connect to the backend server with a JWT token.
@@ -127,6 +153,10 @@ class BridgeService {
 
     this.socket.on('session:sync', (data) => {
       this.emit('session:sync', data);
+      if (data?.orchestrationState) {
+        this.latestOrchestrationState = data.orchestrationState;
+        this.emit('orchestration:state', data.orchestrationState);
+      }
     });
 
     this.socket.on('session:extension-disconnected', () => {
@@ -141,21 +171,72 @@ class BridgeService {
       this.emit('session:extension-reconnected', data);
     });
 
-    // Command events from extension
+    // Command events from PC / extension
     this.socket.on('command:pending', (envelope) => {
-      this.emit('command:pending', envelope.payload);
+      const payload = envelope.payload;
+      if (payload?.commandId && !this.commandHistory.has(payload.commandId)) {
+        this.commandHistory.set(payload.commandId, {
+          ...payload,
+          status: 'pending',
+          output: '',
+          receivedAt: new Date().toISOString(),
+        });
+      }
+      this.emit('command:pending', payload);
     });
 
     this.socket.on('command:output', (envelope) => {
-      this.emit('command:output', envelope.payload);
+      const payload = envelope.payload;
+      if (payload?.commandId) {
+        const existing = this.commandHistory.get(payload.commandId);
+        if (existing) {
+          existing.output = ((existing.output || '') + (payload.data || '')).slice(-8000);
+        }
+      }
+      this._appendLogEntry({
+        id: `${payload.commandId}-${payload.sequence}`,
+        type: 'output',
+        stream: payload.stream,
+        data: payload.data,
+        commandId: payload.commandId,
+        timestamp: new Date().toISOString(),
+      });
+      this.emit('command:output', payload);
     });
 
     this.socket.on('command:complete', (envelope) => {
-      this.emit('command:complete', envelope.payload);
+      const payload = envelope.payload;
+      const nextStatus = payload.cancelled
+        ? 'cancelled'
+        : payload.timedOut
+          ? 'timed_out'
+          : payload.exitCode === 0
+            ? 'completed'
+            : 'failed';
+      if (payload?.commandId && this.commandHistory.has(payload.commandId)) {
+        const existing = this.commandHistory.get(payload.commandId);
+        existing.status = nextStatus;
+        existing.exitCode = payload.exitCode;
+      }
+      this._appendLogEntry({
+        id: `complete-${payload.commandId}`,
+        type: 'complete',
+        data: `exit ${payload.exitCode}  (${payload.duration}ms)`,
+        commandId: payload.commandId,
+        exitCode: payload.exitCode,
+        timestamp: new Date().toISOString(),
+      });
+      this.emit('command:complete', payload);
     });
 
     this.socket.on('command:status', (envelope) => {
-      this.emit('command:status', envelope.payload);
+      const payload = envelope.payload;
+      if (payload?.commandId && this.commandHistory.has(payload.commandId)) {
+        const existing = this.commandHistory.get(payload.commandId);
+        existing.status = payload.status;
+        existing.decisionReason = payload.reason;
+      }
+      this.emit('command:status', payload);
     });
 
     this.socket.on('command:suggest_fix', (envelope) => {
@@ -163,7 +244,16 @@ class BridgeService {
     });
 
     this.socket.on('log:entry', (envelope) => {
-      this.emit('log:entry', envelope.payload);
+      const payload = envelope.payload;
+      this._appendLogEntry({
+        id: `log-${Date.now()}-${Math.random()}`,
+        type: 'log',
+        level: payload.level,
+        data: payload.message,
+        source: payload.source,
+        timestamp: new Date().toISOString(),
+      });
+      this.emit('log:entry', payload);
     });
 
     // Chat events from extension
@@ -214,6 +304,20 @@ class BridgeService {
 
     this.socket.on('cli:status', (envelope) => {
       this.emit('cli:status', envelope.payload);
+    });
+
+    // Orchestration Events
+    this.socket.on('orchestration:state', (envelope) => {
+      this.latestOrchestrationState = envelope.payload;
+      this.emit('orchestration:state', envelope.payload);
+    });
+
+    this.socket.on('orchestration:activity', (envelope) => {
+      this.emit('orchestration:activity', envelope.payload);
+    });
+
+    this.socket.on('orchestration:agent-update', (envelope) => {
+      this.emit('orchestration:agent-update', envelope.payload);
     });
 
     // Timeline Events
@@ -435,6 +539,24 @@ class BridgeService {
 
   stopCLI(sessionId) {
     this.sendMessage('cli:stop', { sessionId });
+  }
+
+  // ─── Multi-Agent Orchestration Methods ───────────────────────
+
+  requestOrchestrationState() {
+    this.sendMessage('orchestration:request-state', {});
+  }
+
+  startAgent(agent, cwd = '', args = []) {
+    this.sendMessage('agent:start', { agent, cwd: cwd || undefined, args });
+  }
+
+  stopAgent(agentId) {
+    this.sendMessage('agent:stop', { agentId });
+  }
+
+  focusAgent(agentId) {
+    this.sendMessage('agent:focus', { agentId });
   }
 
   // ─── Event System ───────────────────────────────────────────

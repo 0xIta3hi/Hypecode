@@ -40,7 +40,8 @@ export const useDrawer = () => useContext(DrawerContext);
 // ─── Menu Items ──────────────────────────────────────────────
 
 const MENU_ITEMS = [
-  { route: '/chat', label: 'Copilot CLI', icon: 'terminal', description: 'Chat with GitHub Copilot' },
+  { route: '/orchestrator', label: 'Orchestrator', icon: 'git-network', description: 'Live agents, diffs & activity' },
+  { route: '/chat', label: 'Agent CLI', icon: 'terminal', description: 'Interactive agent terminal' },
   { route: '/index', label: 'Commands', icon: 'code-slash', description: 'Approve & run commands' },
   { route: '/timeline', label: 'Timeline', icon: 'time', description: 'Visual history & time-travel' },
   { route: '/logs', label: 'Logs', icon: 'document-text', description: 'View command history' },
@@ -76,7 +77,7 @@ function Drawer({ isOpen, onClose }) {
   };
 
   const connectionLabel = () => {
-    if (connectionState === ConnectionState.PAIRED) return 'Connected to VS Code';
+    if (connectionState === ConnectionState.PAIRED) return 'Connected to PC';
     if (connectionState === ConnectionState.CONNECTED) return 'Connected (not paired)';
     if (connectionState === ConnectionState.CONNECTING) return 'Connecting...';
     return 'Disconnected';
@@ -214,6 +215,7 @@ export default function RootLayout() {
           }}
         >
           <Stack.Screen name="index" />
+          <Stack.Screen name="orchestrator" />
           <Stack.Screen name="chat" />
           <Stack.Screen name="timeline" />
           <Stack.Screen name="logs" />

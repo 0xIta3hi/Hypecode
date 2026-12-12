@@ -71,6 +71,24 @@ export function createBridgeServer(config: Partial<ServerConfig> = {}): BridgeSe
     res.json({ token: apiKey });
   });
 
+  app.get('/api/sessions/:sessionId', (req, res) => {
+    const session = sessionManager.getSession(req.params.sessionId);
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    res.json({
+      id: session.id,
+      status: session.status,
+      createdAt: session.createdAt,
+      expiresAt: session.expiresAt,
+      lastActivityAt: session.lastActivityAt,
+      extensionConnected: !!session.extensionSocketId,
+      mobileConnected: !!session.mobileSocketId,
+      pendingCommandsCount: sessionManager.getPendingCommands(session.id).length,
+      pendingApprovalsCount: sessionManager.getPendingApprovals(session.id).length,
+    });
+  });
+
   let httpServer: HttpServer | null = null;
   let io: SocketIOServer | null = null;
 

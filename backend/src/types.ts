@@ -86,6 +86,9 @@ export interface FileChangePayload {
   before_hash: string;
   after_hash: string;
   projectRoot?: string;
+  agentId?: string;
+  agentName?: string;
+  agentType?: string;
 }
 
 export interface CommandPayload {
@@ -93,6 +96,67 @@ export interface CommandPayload {
   exit_code: number;
   output: string;
   snapshot_hash?: string;
+  agentId?: string;
+  agentName?: string;
+  agentType?: string;
+}
+
+export type AgentStatus =
+  | 'starting'
+  | 'running'
+  | 'waiting_approval'
+  | 'idle'
+  | 'stopped'
+  | 'error';
+
+export interface AgentInstance {
+  agentId: string;
+  agentType: string;
+  name: string;
+  cwd: string;
+  status: AgentStatus;
+  pid?: number;
+  managed: boolean;
+  currentTask?: string;
+  startedAt: string;
+  lastActivityAt: string;
+  editedFiles: string[];
+  recentCommands: Array<{ command: string; exitCode?: number; timestamp: string }>;
+}
+
+export interface OrchestrationActivity {
+  id: string;
+  timestamp: string;
+  kind:
+    | 'agent_started'
+    | 'agent_stopped'
+    | 'agent_status'
+    | 'file_change'
+    | 'command_submitted'
+    | 'command_decided'
+    | 'command_completed'
+    | 'cli_output'
+    | 'error';
+  agentId: string;
+  agentName: string;
+  agentType: string;
+  title: string;
+  detail?: string;
+  path?: string;
+  diff?: string;
+  command?: string;
+  commandId?: string;
+  status?: string;
+  exitCode?: number;
+  riskLevel?: string;
+}
+
+export interface OrchestrationState {
+  sessionId: string;
+  agents: AgentInstance[];
+  activeAgentId: string | null;
+  recentActivities: OrchestrationActivity[];
+  timestamp: string;
 }
 
 export interface CommandRollbackToPayload {

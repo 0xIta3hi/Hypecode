@@ -6,9 +6,10 @@
 # the extension in development mode — all in one go.
 #
 # Usage:
-#   ./start.sh              # start everything
+#   ./start.sh              # start backend + CLI host + mobile
 #   ./start.sh --no-mobile  # skip mobile (Expo)
-#   ./start.sh --no-ext     # skip VS Code extension
+#   ./start.sh --no-cli     # skip CLI host
+#   ./start.sh --legacy-ext # launch archived VS Code extension instead of CLI
 #   ./start.sh --install    # install deps first, then start
 #   ./start.sh --tunnel     # use Expo tunnel mode (may prompt to install ngrok)
 # ─────────────────────────────────────────────────────────────────
@@ -18,6 +19,7 @@ set -euo pipefail
 # ── Resolve project root (directory containing this script) ──────
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$ROOT/backend"
+CLI_DIR="$ROOT/npm-package"
 MOBILE_DIR="$ROOT/mobile"
 EXTENSION_DIR="$ROOT/extension"
 
@@ -32,23 +34,27 @@ err()  { echo -e "${RED}  ✗${NC} $*"; }
 
 # ── Parse flags ──────────────────────────────────────────────────
 RUN_MOBILE=true
-RUN_EXT=true
+RUN_CLI=true
+RUN_EXT=false
 INSTALL=false
 EXPO_MODE="lan"
 
 for arg in "$@"; do
   case "$arg" in
-    --no-mobile) RUN_MOBILE=false ;;
-    --no-ext)    RUN_EXT=false    ;;
-    --install)   INSTALL=true     ;;
-    --tunnel)    EXPO_MODE="tunnel" ;;
+    --no-mobile)  RUN_MOBILE=false ;;
+    --no-cli)     RUN_CLI=false    ;;
+    --no-ext)     RUN_EXT=false    ;;
+    --legacy-ext) RUN_EXT=true; RUN_CLI=false ;;
+    --install)    INSTALL=true     ;;
+    --tunnel)     EXPO_MODE="tunnel" ;;
     --help|-h)
-      echo "Usage: ./start.sh [--no-mobile] [--no-ext] [--install] [--tunnel]"
+      echo "Usage: ./start.sh [--no-mobile] [--no-cli] [--legacy-ext] [--install] [--tunnel]"
       echo ""
-      echo "  --no-mobile  Skip starting the Expo mobile app"
-      echo "  --no-ext     Skip launching VS Code with the extension"
-      echo "  --install    Run npm install in each package before starting"
-      echo "  --tunnel     Use Expo tunnel mode (default is LAN to avoid ngrok prompt)"
+      echo "  --no-mobile   Skip starting the Expo mobile app"
+      echo "  --no-cli      Skip starting the pure-CLI host"
+      echo "  --legacy-ext  Launch archived VS Code extension instead of CLI host"
+      echo "  --install     Run npm install in each package before starting"
+      echo "  --tunnel      Use Expo tunnel mode (default is LAN to avoid ngrok prompt)"
       exit 0
       ;;
     *) warn "Unknown flag: $arg (ignored)" ;;
@@ -114,8 +120,13 @@ if $INSTALL; then
   log "  → backend"
   (cd "$BACKEND_DIR" && npm install --silent) && ok "backend deps" || warn "backend npm install had warnings"
 
-  log "  → extension"
-  (cd "$EXTENSION_DIR" && npm install --silent) && ok "extension deps" || warn "extension npm install had warnings"
+  log "  → cli (npm-package)"
+  (cd "$CLI_DIR" && npm install --silent) && ok "cli deps" || warn "cli npm install had warnings"
+
+  if $RUN_EXT; then
+    log "  → extension (archived)"
+    (cd "$EXTENSION_DIR" && npm install --silent) && ok "extension deps" || warn "extension npm install had warnings"
+  fi
 
   if $RUN_MOBILE; then
     log "  → mobile"
@@ -141,9 +152,19 @@ EOF
   API_KEY=$(grep -E '^API_KEY=' "$BACKEND_DIR/.env" | tail -1 | cut -d= -f2)
 fi
 
-# ── 3) Compile extension (needed for VS Code to load it) ────────
+# ── 3) Build CLI (or archived extension) ────────────────────────
+if $RUN_CLI; then
+  log "Building Hypecode CLI…"
+  if (cd "$CLI_DIR" && npm run build >/dev/null 2>&1); then
+    ok "CLI compiled"
+  else
+    warn "CLI build had errors"
+  fi
+  echo ""
+fi
+
 if $RUN_EXT; then
-  log "Compiling extension…"
+  log "Compiling archived extension…"
   if (cd "$EXTENSION_DIR" && npx tsc -p ./ 2>&1); then
     ok "Extension compiled"
   else
@@ -172,9 +193,17 @@ if [[ $_tries -lt 20 ]]; then
 fi
 echo ""
 
-# ── 5) Launch VS Code with extension (background — it's a GUI) ──
+# ── 5) Launch CLI host (or archived VS Code extension) ──────────
+if $RUN_CLI; then
+  log "Connecting Hypecode CLI host…"
+  (cd "$CLI_DIR" && node dist/cli.js connect -s "http://127.0.0.1:${BACKEND_PORT}" -k "${API_KEY:-dev-api-key}" -d "$ROOT") &
+  PIDS+=($!)
+  ok "CLI host connected"
+  echo ""
+fi
+
 if $RUN_EXT; then
-  log "Launching VS Code with extension…"
+  log "Launching archived VS Code extension…"
   code --extensionDevelopmentPath="$EXTENSION_DIR" "$ROOT" &
   PIDS+=($!)
   ok "VS Code launched in extension dev mode"
@@ -184,7 +213,7 @@ fi
 # ── Summary ──────────────────────────────────────────────────────
 echo ""
 echo -e "${BOLD}┌──────────────────────────────────────────────────┐${NC}"
-echo -e "${BOLD}│          AI Command Bridge — Running             │${NC}"
+echo -e "${BOLD}│          Hypecode — AI Command Bridge            │${NC}"
 echo -e "${BOLD}├──────────────────────────────────────────────────┤${NC}"
 echo -e "│  Backend:    ${GREEN}http://localhost:${BACKEND_PORT}${NC}"
 echo -e "│  Local IP:   ${CYAN}${LOCAL_IP}${NC}"
@@ -193,13 +222,10 @@ echo -e "│  API Key:    ${YELLOW}${API_KEY}${NC}"
 fi
 echo -e "│                                                  │"
 echo -e "│  ${BOLD}Quick Setup:${NC}                                    │"
-echo -e "│  1. In VS Code → Cmd+Shift+P →                   │"
-echo -e "│     ${CYAN}AI Bridge: Connect to Server${NC}                 │"
-echo -e "│  2. Paste the API key when prompted              │"
-echo -e "│  3. Scan the QR code below with Expo Go          │"
-echo -e "│  4. In mobile app Settings, set server URL to:   │"
+echo -e "│  1. Scan the QR code below with Expo Go          │"
+echo -e "│  2. In mobile Settings, set Server URL to:       │"
 echo -e "│     ${GREEN}http://${LOCAL_IP}:${BACKEND_PORT}${NC}"
-echo -e "│  5. Enter the 6-digit pairing code from VS Code  │"
+echo -e "│  3. Enter API Key & 6-digit pairing code above   │"
 echo -e "│                                                  │"
 echo -e "│  ${YELLOW}Press Ctrl+C to stop all services${NC}               │"
 echo -e "${BOLD}└──────────────────────────────────────────────────┘${NC}"

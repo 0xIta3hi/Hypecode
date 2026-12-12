@@ -9,7 +9,19 @@ import { io, Socket } from 'socket.io-client';
 import { v4 as uuidv4 } from 'uuid';
 import { EventEmitter } from 'events';
 import { logEvent, logger } from '../shared/logger.js';
-import type { MessageEnvelope, ConnectionState, SessionInfo } from '../shared/types.js';
+import type {
+  MessageEnvelope,
+  ConnectionState,
+  SessionInfo,
+  CommandPendingPayload,
+  CommandOutputPayload,
+  CommandCompletePayload,
+  CommandStatusPayload,
+  CommandSuggestFixPayload,
+  OrchestrationState,
+  OrchestrationActivity,
+  AgentInstance,
+} from '../shared/types.js';
 
 export interface ApprovalRequestOptions {
   timeoutMs?: number;
@@ -99,12 +111,52 @@ export class BridgeClient extends EventEmitter {
     this.setState('disconnected');
   }
 
-  sendCLIOutput(payload: { sessionId: string; data: string; timestamp: string }): void {
+  sendCLIOutput(payload: { sessionId: string; agentId?: string; agentType?: string; agentName?: string; data: string; timestamp: string }): void {
     this.sendMessage('cli:output', payload);
   }
 
-  sendCLIStatus(payload: { sessionId: string; running: boolean; exitCode?: number; error?: string }): void {
+  sendCLIStatus(payload: { sessionId: string; agentId?: string; agentType?: string; agentName?: string; running: boolean; pid?: number; exitCode?: number; error?: string }): void {
     this.sendMessage('cli:status', payload);
+  }
+
+  // ─── Command Lifecycle Events ───────────────────────────
+
+  sendPendingCommand(payload: CommandPendingPayload): void {
+    this.sendMessage('command:pending', payload);
+  }
+
+  sendCommandOutput(payload: CommandOutputPayload): void {
+    this.sendMessage('command:output', payload);
+  }
+
+  sendCommandComplete(payload: CommandCompletePayload): void {
+    this.sendMessage('command:complete', payload);
+  }
+
+  sendCommandStatus(payload: CommandStatusPayload): void {
+    this.sendMessage('command:status', payload);
+  }
+
+  sendCommandSuggestFix(payload: CommandSuggestFixPayload): void {
+    this.sendMessage('command:suggest_fix', payload);
+  }
+
+  sendLog(payload: { level: 'info' | 'warn' | 'error' | 'debug'; message: string; source: string }): void {
+    this.sendMessage('log:entry', payload);
+  }
+
+  // ─── Orchestration Events ───────────────────────────────
+
+  sendOrchestrationState(state: OrchestrationState): void {
+    this.sendMessage('orchestration:state', state);
+  }
+
+  sendOrchestrationActivity(activity: OrchestrationActivity): void {
+    this.sendMessage('orchestration:activity', activity);
+  }
+
+  sendOrchestrationAgentUpdate(agent: AgentInstance): void {
+    this.sendMessage('orchestration:agent-update', agent);
   }
 
   // ─── Agent Events ───────────────────────────────────────
@@ -390,6 +442,52 @@ export class BridgeClient extends EventEmitter {
 
     this.socket.on('cli:stop', (envelope: MessageEnvelope) => {
       this.emit('cli:stop', envelope.payload);
+    });
+
+    // Command decisions & control from mobile
+    this.socket.on('command:approve', (envelope: MessageEnvelope) => {
+      this.emit('command:approve', envelope.payload);
+    });
+
+    this.socket.on('command:deny', (envelope: MessageEnvelope) => {
+      this.emit('command:deny', envelope.payload);
+    });
+
+    this.socket.on('command:custom', (envelope: MessageEnvelope) => {
+      const payload = (envelope.payload ?? {}) as Record<string, unknown>;
+      this.emit('command:custom', {
+        ...payload,
+        idempotencyKey: payload.idempotencyKey || envelope.idempotencyKey || envelope.id,
+      });
+    });
+
+    this.socket.on('command:cancel', (envelope: MessageEnvelope) => {
+      this.emit('command:cancel', envelope.payload);
+    });
+
+    this.socket.on('command:rollback', (envelope: MessageEnvelope) => {
+      this.emit('command:rollback', envelope.payload);
+    });
+
+    this.socket.on('command:rollback-to', (envelope: MessageEnvelope) => {
+      this.emit('command:rollback-to', envelope.payload);
+    });
+
+    // Orchestration controls from mobile
+    this.socket.on('orchestration:request-state', () => {
+      this.emit('orchestration:request-state');
+    });
+
+    this.socket.on('agent:start', (envelope: MessageEnvelope) => {
+      this.emit('agent:start', envelope.payload);
+    });
+
+    this.socket.on('agent:stop', (envelope: MessageEnvelope) => {
+      this.emit('agent:stop', envelope.payload);
+    });
+
+    this.socket.on('agent:focus', (envelope: MessageEnvelope) => {
+      this.emit('agent:focus', envelope.payload);
     });
   }
 

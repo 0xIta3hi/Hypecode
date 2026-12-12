@@ -159,7 +159,9 @@ export default function TimelineScreen() {
           {isFile && (
             <View style={s.fileBody}>
               <Text style={s.filePath} numberOfLines={1}>{item.payload.path}</Text>
-              <Text style={s.fileAction}>Modified file content</Text>
+              <Text style={s.fileAction}>
+                Modified by {item.payload.agentName || item.agent || 'agent'}
+              </Text>
             </View>
           )}
 
@@ -193,7 +195,7 @@ export default function TimelineScreen() {
       {connectionState !== ConnectionState.PAIRED && (
         <View style={s.warningBanner}>
           <Ionicons name="information-circle" size={16} color="#FFF" />
-          <Text style={s.warningText}>Connect to VS Code to view session timeline</Text>
+          <Text style={s.warningText}>Connect to PC to view session timeline</Text>
         </View>
       )}
 

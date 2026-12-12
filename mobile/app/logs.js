@@ -19,37 +19,47 @@ import { COLORS } from '../constants/theme';
 import { HeaderBar } from './_layout';
 
 export default function LogsScreen() {
-  const [logs, setLogs] = useState([]);
+  const [logs, setLogs] = useState(() => bridgeService.getLogs());
   const [autoScroll, setAutoScroll] = useState(true);
   const flatListRef = useRef(null);
 
   useEffect(() => {
+    setLogs(bridgeService.getLogs());
+
     const unsubOutput = bridgeService.on('command:output', (payload) => {
-      setLogs((prev) => [
-        ...prev,
-        {
-          id: `${payload.commandId}-${payload.sequence}`,
-          type: 'output',
-          stream: payload.stream,
-          data: payload.data,
-          commandId: payload.commandId,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      setLogs((prev) => {
+        const id = `${payload.commandId}-${payload.sequence}`;
+        if (prev.some((e) => e.id === id)) return prev;
+        return [
+          ...prev,
+          {
+            id,
+            type: 'output',
+            stream: payload.stream,
+            data: payload.data,
+            commandId: payload.commandId,
+            timestamp: new Date().toISOString(),
+          },
+        ];
+      });
     });
 
     const unsubComplete = bridgeService.on('command:complete', (payload) => {
-      setLogs((prev) => [
-        ...prev,
-        {
-          id: `complete-${payload.commandId}`,
-          type: 'complete',
-          data: `exit ${payload.exitCode}  (${payload.duration}ms)`,
-          commandId: payload.commandId,
-          exitCode: payload.exitCode,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      setLogs((prev) => {
+        const id = `complete-${payload.commandId}`;
+        if (prev.some((e) => e.id === id)) return prev;
+        return [
+          ...prev,
+          {
+            id,
+            type: 'complete',
+            data: `exit ${payload.exitCode}  (${payload.duration}ms)`,
+            commandId: payload.commandId,
+            exitCode: payload.exitCode,
+            timestamp: new Date().toISOString(),
+          },
+        ];
+      });
     });
 
     const unsubLog = bridgeService.on('log:entry', (payload) => {
@@ -75,7 +85,10 @@ export default function LogsScreen() {
     }
   }, [logs, autoScroll]);
 
-  const clearLogs = () => setLogs([]);
+  const clearLogs = () => {
+    bridgeService.clearLogs();
+    setLogs([]);
+  };
 
   const getLogColor = (item) => {
     if (item.type === 'output') return item.stream === 'stderr' ? COLORS.stderr : COLORS.stdout;

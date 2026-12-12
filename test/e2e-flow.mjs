@@ -234,6 +234,44 @@ async function main() {
     });
   });
 
+  log('TEST', 'Step 9: Verifying multi-agent orchestration relay...');
+  const orchReceived = new Promise((resolve) => {
+    mobileSocket.once('orchestration:state', (env) => resolve(env));
+  });
+  extensionSocket.emit('orchestration:state', {
+    id: 'e2e-orch-1',
+    type: 'orchestration:state',
+    sessionId: sessionCreated.sessionId,
+    timestamp: new Date().toISOString(),
+    payload: {
+      sessionId: sessionCreated.sessionId,
+      activeAgentId: 'claude-1',
+      agents: [{
+        agentId: 'claude-1',
+        agentType: 'claude',
+        name: 'Claude #1',
+        cwd: '/tmp',
+        status: 'running',
+        managed: true,
+        startedAt: new Date().toISOString(),
+        lastActivityAt: new Date().toISOString(),
+        editedFiles: ['README.md'],
+        recentCommands: [],
+      }],
+      recentActivities: [],
+      timestamp: new Date().toISOString(),
+    },
+  });
+  const orchEnv = await orchReceived;
+  assert.equal(orchEnv.payload.activeAgentId, 'claude-1');
+
+  const syncAfterOrch = new Promise((resolve) => {
+    mobileSocket.once('session:sync', (sync) => resolve(sync));
+  });
+  mobileSocket.emit('session:sync-request', {});
+  const syncData = await syncAfterOrch;
+  assert.equal(syncData.orchestrationState?.activeAgentId, 'claude-1');
+
   console.log('\n═══════════════════════════════════════════════');
   console.log('  ✅ End-to-End Flow Test PASSED');
   console.log('═══════════════════════════════════════════════');

@@ -179,7 +179,7 @@ test('Socket relay hardens approvals, suppresses duplicates, and resumes session
     assert.equal(rAck2.duplicate, true);
     assert.equal(chatRespCount, 1);
 
-    // 5. Pending command stays queued for sync across mobile reconnect
+    // 5. Pending command + orchestration state stay queued for sync across mobile reconnect
     const pend2Prom = waitForEvent(mob, 'command:pending');
     ext.emit('command:pending', {
       id: 'env-pend-2',
@@ -196,6 +196,33 @@ test('Socket relay hardens approvals, suppresses duplicates, and resumes session
       },
     });
     await pend2Prom;
+
+    const orchProm = waitForEvent(mob, 'orchestration:state');
+    ext.emit('orchestration:state', {
+      id: 'env-orch-1',
+      type: 'orchestration:state',
+      sessionId: created.sessionId,
+      timestamp: new Date().toISOString(),
+      payload: {
+        sessionId: created.sessionId,
+        activeAgentId: 'claude-1',
+        agents: [{
+          agentId: 'claude-1',
+          agentType: 'claude',
+          name: 'Claude #1',
+          cwd: '/tmp',
+          status: 'running',
+          managed: true,
+          startedAt: new Date().toISOString(),
+          lastActivityAt: new Date().toISOString(),
+          editedFiles: ['src/index.ts'],
+          recentCommands: [],
+        }],
+        recentActivities: [],
+        timestamp: new Date().toISOString(),
+      },
+    });
+    await orchProm;
 
     // Extension disconnects and reconnects with reconnectToken
     const mobExtDisconn = waitForEvent(mob, 'session:extension-disconnected');
@@ -233,6 +260,8 @@ test('Socket relay hardens approvals, suppresses duplicates, and resumes session
     assert.equal(mobResumed.sessionId, created.sessionId);
     assert.equal(mobSync.extensionConnected, true);
     assert.ok(mobSync.pendingCommands.some((c) => c.commandId === 'cmd-sync-1'));
+    assert.equal(mobSync.orchestrationState?.activeAgentId, 'claude-1');
+    assert.equal(mobSync.orchestrationState?.agents?.[0]?.name, 'Claude #1');
   } finally {
     ext.disconnect();
     mob.disconnect();
